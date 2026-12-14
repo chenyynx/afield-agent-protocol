@@ -1,0 +1,2650 @@
+import { randomUUID } from "node:crypto";
+import { realpathSync } from "node:fs";
+import { extname } from "node:path";
+
+import {
+  AAP_PROTOCOL_VERSION,
+  AapError,
+  AapSessionEngine,
+  cap,
+  type AapHandler,
+  type AgentDescriptor,
+  type AgentsWatchEvent,
+  type AuthenticateResult,
+  type CallOptions,
+  type Command,
+  type CreateSessionRequest,
+  type CreateSessionResponse,
+  type FormField,
+  type ID,
+  type InspectContextRequest,
+  type InspectContextResponse,
+  type Interaction,
+  type RunSessionActionResponse,
+  type Selection,
+  type SelectionValue,
+  type SendResult,
+  type Session,
+  type SessionAction,
+  type SessionsWatchEvent,
+  type SlotKind,
+  type SlotSnapshot,
+  type SlotSummary,
+  type SlotsWatchEvent,
+  type SlotWatchEvent,
+  type Snapshot,
+  type TimelineItem,
+  type TimelineSlice,
+  type Turn,
+  type WatchEvent,
+} from "@anywhere-labs/aap";
+import {
+  formatSlashCommandLine,
+  mapElicitationFields,
+  mapElicitationInputToContent,
+  type ElicitationRequestedSchema,
+} from "@anywhere-labs/aap/adapters";
+
+import { AsyncQuestions, displayParts, isAsyncQuestion, questionForm } from "./async-questions.js";
+import {
+  CODEX_LOCKED_REASON,
+  CODEX_MODES,
+  buildCodexCapabilities,
+  buildCodexCommands,
+  buildCodexPreSessionSelections,
+  type CodexCatalog,
+} from "./mapper.js";
+import { CodexRpc, REQUEST_RESOLVED, type CodexRpcLike, type RpcId, type ServerRequestHandler } from "./rpc.js";
+
+const AA_ATTACHMENT_PREVIEW_RE =
+  /@(?:\/|~\/|[A-Za-z]:[/\\])[^\r\n@]*?[/\\]attachments[/\\](?:[^/\\\s@]+[/\\])?[0-9a-z]{4,14}-[0-9a-f]{12}-((?:[^\s@]+?\.[A-Za-z0-9]{1,10})(?=\s|@|$|[^\x00-\x7F])|[^\s@]+)/gu;
+
+function escapeRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/gu, "\\$&");
+}
+
+function attachmentBaseName(filePath: string): string {
+  const leaf = filePath.split(/[/\\]/u).pop() ?? "";
+  return leaf.replace(/^[0-9a-z]{4,14}-[0-9a-f]{12}-/iu, "");
+}
+
+function sanitizePreviewTitle(preview: string, cwd?: string): string {
+  const attachmentNames: string[] = [];
+  let cleaned = preview.replace(AA_ATTACHMENT_PREVIEW_RE, (_match, origName: string) => {
+    const trimmed = origName.trim();
+    if (trimmed) attachmentNames.push(trimmed);
+    return " ";
+  });
+
+  const normCwd = cwd?.trim().replace(/[/\\]+$/u, "");
+  if (normCwd) {
+    const cwdPrefixRe = new RegExp(`@${escapeRegExp(normCwd)}[/\\\\]`, "gu");
+    cleaned = cleaned.replace(cwdPrefixRe, "@");
+  }
+
+  cleaned = cleaned.replace(/\s+/gu, " ").trim();
+  if (cleaned) return cleaned;
+  return attachmentNames[0] ?? "";
+}
+
+function isRawPathTitle(title: string, cwd?: string): boolean {
+  const trimmed = title.trim();
+  if (!trimmed) return false;
+  if (/[/\\]\.agents-anywhere[/\\]attachments[/\\]/iu.test(trimmed)) return true;
+  const unprefixed = trimmed.replace(/^@/u, "").replace(/[/\\]+$/u, "");
+  const normCwd = cwd?.trim().replace(/[/\\]+$/u, "");
+  if (normCwd && (unprefixed === normCwd || unprefixed.startsWith(`${normCwd}/`) || unprefixed.startsWith(`${normCwd}\\`))) {
+    return true;
+  }
+  return /^@?(?:~\/|[A-Za-z]:[/\\]|\/(?:Users|home|var|tmp|private|opt|etc|Volumes|mnt|root)\/)\S*$/u.test(trimmed);
+}
+
+export interface CodexAdapterOptions {
+  /** Hosts opt in to one extra model sample for new unnamed sessions. Rechecked before applying the result. */
+  shouldAutoTitle?: (sessionId: ID) => boolean;
+  /** Hosts may persist local dismissals and accepted replies without saving any message content. */
+  hasInteractionReceipt?: (sessionId: ID, interactionId: ID) => boolean;
+  agentId?: string;
+  agentTitle?: string;
+  defaultCwd?: string;
+  codexExecutable?: string;
+  codexArgs?: string[];
+  env?: NodeJS.ProcessEnv;
+  onStderr?: (line: string) => void;
+  /** Inject an RPC connection instead of spawning `codex app-server` (used by tests). */
+  rpc?: CodexRpcLike;
+  /** Called once when the `codex app-server` process dies on its own (not on `close()`). */
+  onExit?: (reason: string) => void;
+}
+
+interface ThreadResumeResult {
+  thread?: any;
+  model?: string | null;
+  reasoningEffort?: string | null;
+  approvalPolicy?: unknown;
+  approvalsReviewer?: unknown;
+  sandbox?: unknown;
+  cwd?: string | null;
+}
+
+interface SessionState {
+  id: ID;
+  /** Only set at creation, never when loading history or forking. A rename clears it immediately. */
+  autoTitle?: "pending" | "sampling";
+  /** Notifications can share a stdio read with the turn/start response, before its promise resumes. */
+  startingTurn?: Array<{ method: string; params: unknown }>;
+  questions: AsyncQuestions;
+  threadId: string;
+  cwd: string;
+  model?: string;
+  effort?: string;
+  mode: string;
+  modeOverridden?: boolean;
+  exists: boolean;
+  /** True while `codex app-server` has this thread loaded in memory; cleared on `thread/closed`, `notLoaded`, or eviction errors. */
+  resumed: boolean;
+  /** True when another Codex process holds this thread's exclusive writer lock (read-only fallback via `thread/read`). */
+  lockedByOtherWriter: boolean;
+  resuming: Promise<ThreadResumeResult | null> | null;
+  syncing: Promise<{ unlocked: boolean; changed: boolean }> | null;
+  hydration: Promise<void> | null;
+  turn: { id: ID; interrupted: boolean } | null;
+  /** True from `thread/compact/start` until the compaction turn finishes (or fails/closes). */
+  compacting: boolean;
+  /** Context token count captured just before manual compaction, for `aa/compaction` delta display. */
+  pendingCompactTokensBefore?: number;
+}
+
+function canonicalCwd(dir: string): string {
+  try {
+    return realpathSync(dir);
+  } catch {
+    return dir;
+  }
+}
+
+function rpcErrorMessage(err: unknown): string {
+  return err instanceof Error ? err.message : String(err);
+}
+
+/** True when `codex app-server` reports that a thread is not loaded in memory (never resumed or evicted/unloaded). */
+function isThreadUnloadedError(err: unknown): boolean {
+  const msg = rpcErrorMessage(err).toLowerCase();
+  if (msg.includes("no rollout found")) return false;
+  return (
+    msg.includes("thread not found") ||
+    msg.includes("thread not loaded") ||
+    msg.includes("session not found") ||
+    msg.includes("thread is closed") ||
+    msg.includes("thread closed")
+  );
+}
+
+/** True when `codex app-server` has no persisted rollout on disk for the thread (missing or unmaterialized 0-turn thread). */
+function isRolloutMissingError(err: unknown): boolean {
+  const msg = rpcErrorMessage(err).toLowerCase();
+  return msg.includes("no rollout found") || msg.includes("list_turns is not supported");
+}
+
+/** True when an older server or test fake does not implement `thread/resume` or `thread/read`. */
+function isMethodUnsupportedError(err: unknown): boolean {
+  const msg = rpcErrorMessage(err).toLowerCase();
+  return (
+    msg.includes("method not found") ||
+    msg.includes("unknown method") ||
+    msg.includes("-32601") ||
+    msg.includes("no response queued for thread/resume") ||
+    msg.includes("no response queued for thread/read")
+  );
+}
+
+/** True when an older `codex app-server` rejects `sortKey: "recency_at"` on `thread/list`. */
+function isSortKeyUnsupportedError(err: unknown): boolean {
+  const msg = rpcErrorMessage(err).toLowerCase();
+  return (
+    msg.includes("-32602") ||
+    msg.includes("invalid params") ||
+    msg.includes("unknown variant") ||
+    msg.includes("recency_at") ||
+    msg.includes("sortkey") ||
+    msg.includes("sort_key")
+  );
+}
+
+/** True when another Codex process (e.g. Codex Desktop or another CLI) holds this thread's exclusive writer lock. */
+function isThreadLockedError(err: unknown): boolean {
+  const msg = rpcErrorMessage(err).toLowerCase();
+  if (msg.includes("already has an active writer") || msg.includes("active writer")) return true;
+  if (err && typeof err === "object" && "data" in err) {
+    const data = (err as { data?: unknown }).data;
+    if (data && typeof data === "object" && (data as Record<string, unknown>).reason === "thread_active_writer") {
+      return true;
+    }
+  }
+  return false;
+}
+
+function lockedByOtherWriterError(): AapError {
+  return new AapError(
+    "busy",
+    "This Codex conversation is currently active in another Codex client. Close or release it there and retry.",
+    { retryable: true, details: { reason: CODEX_LOCKED_REASON } },
+  );
+}
+
+function latestCompaction(turn?: Turn) {
+  return turn?.items.filter((item) => item.type === "notice" && item.kind === "compaction").at(-1);
+}
+
+function turnsContentEqual(prev: readonly Turn[], next: readonly Turn[]): boolean {
+  if (prev.length !== next.length) return false;
+  for (let i = 0; i < prev.length; i += 1) {
+    const a = prev[i]!;
+    const b = next[i]!;
+    if (a.id !== b.id || a.status !== b.status) return false;
+    if ((a.error?.code ?? "") !== (b.error?.code ?? "") || (a.error?.message ?? "") !== (b.error?.message ?? "")) {
+      return false;
+    }
+    if (JSON.stringify(a.items) !== JSON.stringify(b.items)) return false;
+  }
+  return true;
+}
+
+/** The permission level a Codex config already sets, so a new session starts where the user's settings put it. */
+function modeFromConfig(config: Record<string, unknown> | undefined): string | undefined {
+  if (!config) return undefined;
+  if (config.sandbox_mode === "danger-full-access" || config.approval_policy === "never") return "bypass";
+  if (config.approvals_reviewer === "auto_review") return "auto";
+  return "default";
+}
+
+function modeFromResume(res: ThreadResumeResult): string | undefined {
+  const sandboxType =
+    typeof res.sandbox === "string"
+      ? res.sandbox
+      : typeof res.sandbox === "object" && res.sandbox !== null
+        ? (res.sandbox as Record<string, unknown>).type
+        : undefined;
+  if (sandboxType === "dangerFullAccess" || sandboxType === "danger-full-access" || res.approvalPolicy === "never") {
+    return "bypass";
+  }
+  if (res.approvalsReviewer === "auto_review") return "auto";
+  if (res.approvalPolicy !== undefined || res.sandbox !== undefined) return "default";
+  return undefined;
+}
+
+export class CodexAdapter implements AapHandler {
+  readonly engine = new AapSessionEngine();
+  protected readonly agentId: string;
+  protected readonly agentTitle: string;
+  protected readonly defaultCwd: string;
+  protected readonly rpc: CodexRpcLike;
+  protected catalog: CodexCatalog | null = null;
+  protected catalogInflight: Promise<CodexCatalog> | null = null;
+  protected readonly states = new Map<ID, SessionState>();
+  protected readonly resolving = new Map<ID, Promise<SessionState>>();
+  private readonly createRequests = new Map<string, {
+    sessionId?: ID;
+    pending?: Promise<CreateSessionResponse>;
+    response?: CreateSessionResponse;
+  }>();
+  protected closed = false;
+
+  protected constructor(protected readonly options: CodexAdapterOptions) {
+    this.agentId = options.agentId ?? "codex";
+    this.agentTitle = options.agentTitle ?? "Codex";
+    this.defaultCwd = canonicalCwd(options.defaultCwd ?? process.cwd());
+    this.rpc =
+      options.rpc ??
+      new CodexRpc({
+        executable: options.codexExecutable,
+        args: options.codexArgs,
+        cwd: this.defaultCwd,
+        env: options.env,
+        onStderr: options.onStderr,
+      });
+    this.rpc.setServerRequestHandler(this.handleServerRequest.bind(this));
+    this.rpc.onNotification(this.onNotification);
+    this.rpc.onClose((reason) => {
+      for (const st of this.states.values()) st.resumed = false;
+      this.cancelPending();
+      this.syncAgentDescriptor(reason);
+      if (this.closed) return;
+      try {
+        this.options.onExit?.(reason);
+      } catch {
+        // A host callback's failure must not break teardown.
+      }
+    });
+    this.syncAgentDescriptor();
+  }
+
+  static async connect(options: CodexAdapterOptions = {}): Promise<CodexAdapter> {
+    const adapter = new CodexAdapter(options);
+    await adapter.initialize();
+    return adapter;
+  }
+
+  protected async initialize(): Promise<void> {
+    try {
+      await this.rpc.request("initialize", {
+        clientInfo: { name: "aap-adapter-codex", title: "AAP Adapter", version: "0.1.0" },
+        capabilities: { experimentalApi: true },
+      });
+      this.rpc.notify("initialized");
+      await this.loadCatalog();
+    } catch (err) {
+      this.syncAgentDescriptor(String(err instanceof Error ? err.message : err));
+    }
+  }
+
+  async close(): Promise<void> {
+    this.flush();
+    this.texts.clear();
+    this.toolOutputs.clear();
+    this.closed = true;
+    this.rpc.close();
+  }
+
+  protected agentRef() {
+    return { id: this.agentId, title: this.agentTitle };
+  }
+
+  protected syncAgentDescriptor(error?: string): void {
+    const desc: AgentDescriptor = {
+      id: this.agentId,
+      title: this.agentTitle,
+      protocol_version: AAP_PROTOCOL_VERSION,
+      status: error ? "error" : "ready",
+      ...(error ? { error_message: error } : {}),
+      auth: { status: "authenticated", methods: [] },
+      capabilities: {
+        create_session: cap(true, !error, error ? "agent_error" : undefined),
+        get_sessions: cap(true, true),
+        watch_sessions: cap(true, true),
+        inspect_context: cap(true, true),
+      },
+    };
+    this.engine.upsertAgent(desc);
+  }
+
+  protected async loadCatalog(): Promise<CodexCatalog> {
+    if (this.catalog) return this.catalog;
+    if (this.catalogInflight) return this.catalogInflight;
+    this.catalogInflight = (async () => {
+      const models = await this.rpc.request<{ data: unknown[] }>("model/list", {});
+      const profiles = await this.rpc.request<{ data: unknown[] }>("permissionProfile/list", {});
+      const defaultMode = await this.rpc
+        .request<{ config?: Record<string, unknown> }>("config/read", { includeLayers: false })
+        .then((r) => modeFromConfig(r.config))
+        .catch(() => undefined);
+      const catalog: CodexCatalog = {
+        models: (models.data ?? []).slice(0, 10).map((m: any) => ({
+          id: m.id ?? "unknown",
+          displayName: m.displayName ?? m.id ?? "Model",
+          description: m.description ?? "",
+          efforts: (m.supportedReasoningEfforts ?? []).map((e: any) => e.reasoningEffort ?? "medium"),
+          defaultEffort: m.defaultReasoningEffort ?? "medium",
+        })),
+        profiles: (profiles.data ?? []).slice(0, 10).map((p: any) => ({
+          id: p.id ?? "default",
+          description: p.description ?? null,
+          allowed: p.allowed !== false,
+        })),
+        ...(defaultMode ? { defaultMode } : {}),
+      };
+      this.catalog = catalog;
+      this.catalogInflight = null;
+      this.syncAgentDescriptor();
+      return catalog;
+    })();
+    return this.catalogInflight;
+  }
+
+  protected readonly pending = new Map<ID, { sessionId: ID; requestId: RpcId; method: string; params: Record<string, any>; resolve: (result: unknown) => void }>();
+
+  protected cancelResult(method: string): unknown {
+    if (method === "item/tool/requestUserInput") return { answers: {} };
+    if (method === "item/permissions/requestApproval") return { permissions: {}, scope: "turn" };
+    if (method === "mcpServer/elicitation/request") return { action: "cancel", content: null, _meta: null };
+    return { decision: "cancel" };
+  }
+
+  /** A non-blocking RPC remains answerable until Codex resolves it or the thread closes. */
+  protected cancelPending(sessionId?: ID, scope: "turn" | "thread" = "thread"): void {
+    for (const [id, p] of [...this.pending.entries()]) {
+      if (sessionId !== undefined && p.sessionId !== sessionId) continue;
+      if (scope === "turn" && p.method === "item/tool/requestUserInput" && p.params.isBlocking === false) continue;
+      try {
+        this.engine.closeInteraction(p.sessionId, id);
+      } catch {
+        // Already closed.
+      }
+      this.pending.delete(id);
+      p.resolve(this.cancelResult(p.method));
+    }
+  }
+
+  protected handleServerRequest: ServerRequestHandler = (method, params, requestId) => {
+    const p = (typeof params === "object" && params !== null ? params : {}) as Record<string, any>;
+    const st = this.stateByThread(p.threadId);
+    const known = [
+      "item/commandExecution/requestApproval",
+      "item/fileChange/requestApproval",
+      "item/permissions/requestApproval",
+      "item/tool/requestUserInput",
+      "mcpServer/elicitation/request",
+    ];
+    if (!known.includes(method)) return Promise.reject(new Error(`Unsupported server request: ${method}`));
+    if (!st) return Promise.resolve(this.cancelResult(method));
+    return new Promise<unknown>((resolve) => {
+      const id = `int_${randomUUID()}`;
+      const turnId = st.turn?.id ?? (typeof p.turnId === "string" ? p.turnId : undefined);
+      const base = {
+        id,
+        blocking: method !== "item/tool/requestUserInput" || p.isBlocking !== false,
+        ...(turnId ? { turn_id: turnId } : {}),
+        ...(typeof p.itemId === "string" ? { item_id: p.itemId } : {}),
+        created_at: new Date().toISOString(),
+        ext: { "codex/method": method },
+      };
+      let interaction: Interaction;
+      if (method === "item/commandExecution/requestApproval") {
+        const detail = [p.reason, p.command ? `$ ${p.command}` : undefined, p.cwd ? `cwd: ${p.cwd}` : undefined].filter(Boolean).join("\n");
+        interaction = {
+          ...base,
+          role: "permission",
+          title: p.command ? `Run ${this.clipText(String(p.command), 80)}` : "Codex wants to run a command",
+          ...(detail ? { summary: detail } : {}),
+          actions: [
+            { id: "allow", kind: "button", label: "Allow", tone: "accent" },
+            { id: "allow_always", kind: "button", label: "Allow for this session" },
+            { id: "deny", kind: "button", label: "Deny", tone: "danger" },
+          ],
+        };
+      } else if (method === "item/fileChange/requestApproval") {
+        const detail = [p.reason, p.grantRoot ? `Root: ${p.grantRoot}` : undefined].filter(Boolean).join("\n");
+        interaction = {
+          ...base,
+          role: "permission",
+          title: "Codex wants to change files",
+          ...(detail ? { summary: detail } : {}),
+          actions: [
+            { id: "allow", kind: "button", label: "Allow", tone: "accent" },
+            { id: "allow_always", kind: "button", label: "Allow for this session" },
+            { id: "deny", kind: "button", label: "Deny", tone: "danger" },
+          ],
+        };
+      } else if (method === "item/permissions/requestApproval") {
+        interaction = {
+          ...base,
+          role: "permission",
+          title: "Codex asks for more permissions",
+          ...(p.reason ? { summary: String(p.reason) } : {}),
+          actions: [
+            { id: "allow", kind: "button", label: "Allow this turn", tone: "accent" },
+            { id: "allow_always", kind: "button", label: "Allow for this session" },
+            { id: "deny", kind: "button", label: "Deny", tone: "danger" },
+          ],
+        };
+      } else if (method === "item/tool/requestUserInput") {
+        const questions: any[] = Array.isArray(p.questions) ? p.questions : [];
+        const fields = questions.map<FormField>((q) => ({
+          id: String(q.id),
+          label: String(q.question ?? q.header ?? ""),
+          ...(q.header ? { description: String(q.header) } : {}),
+          required: true,
+          input: Array.isArray(q.options) && q.options.length > 0
+            ? {
+                type: "single_select",
+                allow_custom: q.isOther === true,
+                options: q.options.map((o: any) => ({ value: String(o.label), label: String(o.label), ...(o.description ? { description: String(o.description) } : {}) })),
+              }
+            : { type: "text", ...(q.isSecret === true ? { secret: true } : {}) },
+        }));
+        interaction = { ...base, ...questionForm(fields) };
+      } else {
+        const serverName = String(p.serverName ?? "An MCP server");
+        const message = typeof p.message === "string" && p.message.trim() ? p.message : `${serverName} asks for input`;
+        const isUrlMode = p.mode === "url" || (!p.requestedSchema && typeof p.url === "string" && p.url.length > 0);
+        if (isUrlMode && typeof p.url === "string" && p.url.length > 0) {
+          interaction = {
+            ...base,
+            role: "external_action",
+            title: message,
+            ...(p.serverName ? { summary: `MCP server: ${serverName}` } : {}),
+            actions: [
+              { id: "accept", kind: "open_url", label: "Open & Authorize", url: String(p.url), confirm_label: "Done" },
+              { id: "decline", kind: "button", label: "Decline", tone: "danger" },
+            ],
+          };
+        } else {
+          const requestedSchema =
+            p.requestedSchema && typeof p.requestedSchema === "object"
+              ? (p.requestedSchema as ElicitationRequestedSchema)
+              : undefined;
+          const fields = mapElicitationFields(requestedSchema);
+          if (fields.length > 0) {
+            interaction = {
+              ...base,
+              role: "question",
+              title: message,
+              ...(p.serverName ? { summary: `MCP server: ${serverName}` } : {}),
+              actions: [
+                { id: "accept", kind: "form", label: "Submit", fields, submit_label: "Submit" },
+                { id: "decline", kind: "button", label: "Decline" },
+              ],
+            };
+          } else {
+            interaction = {
+              ...base,
+              role: "permission",
+              title: `${serverName} asks for input`,
+              ...(p.message ? { summary: String(p.message) } : {}),
+              actions: [
+                { id: "accept", kind: "button", label: "Continue", tone: "accent" },
+                { id: "decline", kind: "button", label: "Decline", tone: "danger" },
+              ],
+            };
+          }
+        }
+      }
+      this.flush();
+      this.pending.set(id, { sessionId: st.id, requestId, method, params: p, resolve });
+      this.engine.putInteraction(st.id, interaction);
+    });
+  };
+
+  async interact(
+    params: { session_id: ID; interaction_id: ID; action_id: string; input?: unknown },
+    _ctx: CallOptions,
+  ): Promise<{ resolved: boolean }> {
+    const st = await this.resolveState(params.session_id);
+    if (isAsyncQuestion(params.interaction_id)) {
+      await this.ensureHydrated(st);
+      return st.questions.respond(params.interaction_id, params.action_id, params.input, async (client_msg_id, text) => {
+        const reply = { session_id: st.id, client_msg_id, parts: [{ type: "text" as const, text }] };
+        const active = st.turn;
+        try {
+          return await this.send(reply, _ctx);
+        } catch (err) {
+          // A steer can lose the race with turn/completed. Only retry an explicit rejection, never an unknown outcome.
+          if (active && !st.turn && /no active turn|turn not found/i.test(rpcErrorMessage(err))) {
+            return this.send(reply, _ctx);
+          }
+          throw err;
+        }
+      });
+    }
+    const pending = this.pending.get(params.interaction_id);
+    if (!pending) {
+      // Throws `interaction_closed` when it was answered already, `not_found` when it never existed.
+      this.engine.closeInteraction(st.id, params.interaction_id);
+      throw new AapError("internal", `Interaction ${params.interaction_id} has no pending request`);
+    }
+    if (pending.sessionId !== st.id) throw new AapError("invalid_argument", `Interaction ${params.interaction_id} belongs to another session`);
+    const interaction = this.engine.getInteraction(st.id, params.interaction_id);
+    if (interaction && !interaction.actions.some((a) => a.id === params.action_id)) {
+      throw new AapError("invalid_argument", `Unknown action: ${params.action_id}`);
+    }
+    const action = params.action_id;
+    let result: unknown;
+    switch (pending.method) {
+      case "item/commandExecution/requestApproval":
+      case "item/fileChange/requestApproval":
+        result = { decision: action === "allow" ? "accept" : action === "allow_always" ? "acceptForSession" : "decline" };
+        break;
+      case "item/permissions/requestApproval":
+        result =
+          action === "deny"
+            ? { permissions: {}, scope: "turn" }
+            : { permissions: pending.params.permissions ?? {}, scope: action === "allow_always" ? "session" : "turn" };
+        break;
+      case "item/tool/requestUserInput": {
+        const answers: Record<string, { answers: string[] }> = {};
+        if (action !== "decline") {
+          const values = typeof params.input === "object" && params.input !== null ? (params.input as Record<string, unknown>) : {};
+          for (const q of Array.isArray(pending.params.questions) ? pending.params.questions : []) {
+            const v = values[String(q.id)];
+            answers[String(q.id)] = { answers: Array.isArray(v) ? v.map(String) : typeof v === "string" && v ? [v] : [] };
+          }
+        }
+        result = { answers };
+        break;
+      }
+      default: {
+        if (action === "accept") {
+          const requestedSchema =
+            pending.params.requestedSchema && typeof pending.params.requestedSchema === "object"
+              ? (pending.params.requestedSchema as ElicitationRequestedSchema)
+              : undefined;
+          const content = requestedSchema ? mapElicitationInputToContent(requestedSchema, params.input) : null;
+          result = { action: "accept", content, _meta: null };
+        } else {
+          result = { action: "decline", content: null, _meta: null };
+        }
+      }
+    }
+    // First responder wins: throws `interaction_closed` if someone else answered meanwhile.
+    this.engine.closeInteraction(st.id, params.interaction_id);
+    this.pending.delete(params.interaction_id);
+    pending.resolve(result);
+    return { resolved: true };
+  }
+
+  // ── Notification mapping ──────────────────────────────────────────────────────────────────────
+
+  protected readonly texts = new Map<string, { sessionId: ID; turnId: ID; seq: number; type: "message" | "thinking"; text: string; dirty: boolean }>();
+  protected readonly toolOutputs = new Map<string, { sessionId: ID; turnId: ID; output: string; dirty: boolean }>();
+  protected flushTimer: NodeJS.Timeout | null = null;
+
+  protected stateByThread(threadId: unknown): SessionState | undefined {
+    return typeof threadId === "string" ? this.states.get(threadId) : undefined;
+  }
+
+  protected scheduleFlush(): void {
+    if (this.flushTimer) return;
+    this.flushTimer = setTimeout(() => this.flush(), 40);
+    this.flushTimer.unref?.();
+  }
+
+  protected flush(): void {
+    if (this.flushTimer) clearTimeout(this.flushTimer);
+    this.flushTimer = null;
+    for (const [itemId, acc] of this.texts) {
+      if (!acc.dirty) continue;
+      acc.dirty = false;
+      if (!this.engine.hasSession(acc.sessionId)) continue;
+      try {
+        this.engine.upsertItem(
+          acc.sessionId,
+          acc.turnId,
+          acc.type === "message"
+            ? { id: itemId, seq: acc.seq, type: "message", parts: [{ type: "text", text: acc.text }] }
+            : { id: itemId, seq: acc.seq, type: "thinking", text: acc.text },
+        );
+      } catch {
+        // Turn may have been reset before flush.
+      }
+    }
+    for (const [itemId, acc] of this.toolOutputs) {
+      if (!acc.dirty) continue;
+      acc.dirty = false;
+      if (!this.engine.hasSession(acc.sessionId)) continue;
+      const item = this.engine.getItem(acc.sessionId, acc.turnId, itemId);
+      if (!item || item.type !== "tool") continue;
+      try {
+        this.engine.upsertItem(acc.sessionId, acc.turnId, { ...item, output: acc.output });
+      } catch {
+        // Turn may have been reset before flush.
+      }
+    }
+  }
+
+  protected ensureTurnFor(st: SessionState, turnId: string): ID {
+    if (st.turn) return st.turn.id;
+    st.turn = { id: turnId, interrupted: false };
+    this.engine.upsertTurn(st.id, {
+      id: turnId,
+      seq: this.engine.allocateTurnSeq(st.id),
+      status: "running",
+      started_at: new Date().toISOString(),
+      checkpoint: { files_restorable: false },
+      items: [],
+    });
+    this.syncHeader(st);
+    return turnId;
+  }
+
+  protected onNotification = (method: string, params: unknown): void => {
+    if (typeof params !== "object" || params === null) return;
+    const p = params as Record<string, any>;
+    if (method === "mcpServer/elicitation/complete" || method === "elicitation/complete") {
+      const elicId = typeof p.elicitationId === "string" ? p.elicitationId : undefined;
+      if (!elicId) return;
+      for (const [id, pending] of [...this.pending.entries()]) {
+        if (pending.method !== "mcpServer/elicitation/request") continue;
+        if (pending.params.elicitationId !== elicId) continue;
+        this.pending.delete(id);
+        try {
+          this.engine.closeInteraction(pending.sessionId, id);
+        } catch {
+          // Already closed.
+        }
+        pending.resolve({ action: "accept", content: null, _meta: null });
+      }
+      return;
+    }
+    const st = this.stateByThread(p.threadId ?? p.turn?.threadId);
+    if (!st) return;
+    if (st.startingTurn && (method.startsWith("turn/") || method.startsWith("item/") || method === "rawResponseItem/completed" || method === "error")) {
+      st.startingTurn.push({ method, params });
+      return;
+    }
+    switch (method) {
+      case "serverRequest/resolved":
+        for (const [id, request] of this.pending) {
+          if (request.sessionId !== st.id || request.requestId !== p.requestId) continue;
+          this.pending.delete(id);
+          request.resolve(REQUEST_RESOLVED);
+          this.engine.closeInteraction(st.id, id);
+          break;
+        }
+        return;
+      case "turn/started":
+        if (p.turn?.id) this.ensureTurnFor(st, String(p.turn.id));
+        return;
+      case "rawResponseItem/completed":
+        if (p.item?.type === "function_call") st.questions.observe(p.item, p.turnId);
+        return;
+      case "item/started":
+      case "item/completed":
+        if (p.item?.type === "agentMessage" || method === "item/completed") {
+          st.questions.observe(p.item, p.turnId ?? st.turn?.id);
+        }
+        this.onItem(st, String(p.turnId ?? st.turn?.id ?? ""), p.item, method === "item/completed");
+        return;
+      case "item/agentMessage/delta":
+        this.onTextDelta(st, String(p.turnId), String(p.itemId), "message", String(p.delta ?? ""));
+        return;
+      case "item/reasoning/summaryTextDelta":
+      case "item/reasoning/textDelta":
+        this.onTextDelta(st, String(p.turnId), String(p.itemId), "thinking", String(p.delta ?? ""));
+        return;
+      case "item/commandExecution/outputDelta":
+        this.onOutputDelta(st, String(p.itemId), String(p.delta ?? ""));
+        return;
+      case "thread/name/updated":
+        if (typeof p.threadName === "string" && p.threadName) {
+          st.autoTitle = undefined;
+          const title = this.clipText(p.threadName, 80);
+          this.engine.updateSession(st.id, (cur) => ({ ...cur, title }));
+        }
+        return;
+      case "thread/closed":
+        st.resumed = false;
+        this.cancelPending(st.id);
+        if (st.turn) {
+          this.flush();
+          this.finishTurn(
+            st,
+            st.turn.interrupted ? "interrupted" : "error",
+            st.turn.interrupted ? undefined : { code: "thread_closed", message: "Codex thread was closed", retryable: true },
+          );
+        } else if (st.compacting) {
+          st.compacting = false;
+          st.pendingCompactTokensBefore = undefined;
+          this.syncHeader(st);
+        }
+        return;
+      case "thread/compacted":
+        this.onThreadCompacted(st, typeof p.turnId === "string" && p.turnId ? p.turnId : undefined);
+        return;
+      case "thread/status/changed": {
+        const statusType = typeof p.status === "object" && p.status !== null ? p.status.type : p.status;
+        if (statusType === "notLoaded") {
+          st.resumed = false;
+        } else if (statusType === "idle" || statusType === "active") {
+          st.resumed = true;
+        }
+        return;
+      }
+      case "thread/tokenUsage/updated":
+        this.onTokenUsage(st, p.tokenUsage);
+        return;
+      case "turn/completed":
+        this.onTurnCompleted(st, p.turn);
+        return;
+      case "error":
+        if (p.willRetry !== true) {
+          if (st.turn) {
+            this.flush();
+            this.finishTurn(st, "error", { code: "codex_error", message: String(p.error?.message ?? "Codex stopped with an error"), retryable: false });
+          } else if (st.compacting) {
+            st.compacting = false;
+            st.pendingCompactTokensBefore = undefined;
+            this.syncHeader(st);
+          }
+        }
+        return;
+      default:
+        return;
+    }
+  };
+
+  protected onTextDelta(st: SessionState, turnId: string, itemId: string, type: "message" | "thinking", delta: string): void {
+    if (!delta) return;
+    const turn = this.ensureTurnFor(st, turnId);
+    let acc = this.texts.get(itemId);
+    if (!acc) {
+      acc = { sessionId: st.id, turnId: turn, seq: this.engine.allocateItemSeq(st.id, turn), type, text: "", dirty: false };
+      this.texts.set(itemId, acc);
+    }
+    acc.text += delta;
+    acc.dirty = true;
+    this.scheduleFlush();
+  }
+
+  protected onOutputDelta(st: SessionState, itemId: string, delta: string): void {
+    const turnId = st.turn?.id;
+    if (!turnId || !delta) return;
+    let acc = this.toolOutputs.get(itemId);
+    if (!acc || acc.sessionId !== st.id || acc.turnId !== turnId) {
+      const item = this.engine.getItem(st.id, turnId, itemId);
+      if (!item || item.type !== "tool") return;
+      acc = {
+        sessionId: st.id,
+        turnId,
+        output: typeof item.output === "string" ? item.output : "",
+        dirty: false,
+      };
+      this.toolOutputs.set(itemId, acc);
+    }
+    acc.output = (acc.output + delta).slice(-20000);
+    acc.dirty = true;
+    this.scheduleFlush();
+  }
+
+  protected onTokenUsage(st: SessionState, usage: any): void {
+    if (!usage) return;
+    const num = (v: unknown): number | undefined => (typeof v === "number" && Number.isFinite(v) && v >= 0 ? Math.round(v) : undefined);
+    const used = num(usage.last?.totalTokens);
+    const limit = num(usage.modelContextWindow);
+    const input = num(usage.total?.inputTokens);
+    const output = num(usage.total?.outputTokens);
+    this.engine.updateSession(st.id, (cur) => ({
+      ...cur,
+      usage: {
+        ...(cur.usage ?? {}),
+        ...(input !== undefined ? { input_tokens: input } : {}),
+        ...(output !== undefined ? { output_tokens: output } : {}),
+        ...(used !== undefined ? { context_used_tokens: used } : {}),
+        ...(limit ? { context_limit_tokens: limit } : {}),
+      },
+    }));
+    if (used !== undefined && st.pendingCompactTokensBefore !== undefined && st.turn) {
+      this.patchCompactionTokenDelta(st, st.turn.id, st.pendingCompactTokensBefore, used);
+    }
+  }
+
+  protected patchCompactionTokenDelta(st: SessionState, turnId: ID, tokensBefore: number, tokensAfter: number): void {
+    const turn = this.engine.getTurn(st.id, turnId);
+    if (!turn) return;
+    const notice = latestCompaction(turn);
+    if (!notice || notice.type !== "notice") return;
+    this.engine.upsertItem(st.id, turnId, {
+      ...notice,
+      ext: {
+        ...(notice.ext ?? {}),
+        "aa/compaction": { tokens_before: tokensBefore, tokens_after: tokensAfter },
+      },
+    });
+  }
+
+  protected onThreadCompacted(st: SessionState, turnId?: string): void {
+    const id = turnId ?? st.turn?.id ?? `compact_${randomUUID()}`;
+    const tokensBefore = st.pendingCompactTokensBefore;
+    const tokensAfter = this.engine.getSession(st.id).usage?.context_used_tokens;
+    // Compatibility fallback for Codex servers that emit `thread/compacted` without `turn/started` / `turn/completed`.
+    const turn = this.engine.getTurn(st.id, id);
+    if (!turn) {
+      const now = new Date().toISOString();
+      this.engine.upsertTurn(st.id, {
+        id,
+        seq: this.engine.allocateTurnSeq(st.id),
+        status: "completed",
+        started_at: now,
+        ended_at: now,
+        checkpoint: { files_restorable: false },
+        items: [],
+      });
+    }
+    const existing = latestCompaction(turn);
+    this.engine.upsertItem(st.id, id, {
+      id: existing?.id ?? `cmp_${id}`,
+      seq: existing?.seq ?? this.engine.allocateItemSeq(st.id, id),
+      type: "notice",
+      kind: "compaction",
+      title: "Context compacted",
+      ext: {
+        ...existing?.ext,
+        "aap/status": "completed",
+        ...(tokensBefore != null && tokensAfter != null
+          ? { "aa/compaction": { tokens_before: tokensBefore, tokens_after: tokensAfter } }
+          : {}),
+      },
+    });
+    if (st.turn) return;
+    st.compacting = false;
+    st.pendingCompactTokensBefore = undefined;
+    this.syncHeader(st, { status: "idle" });
+  }
+
+  protected onTurnCompleted(st: SessionState, turn: any): void {
+    this.flush();
+    for (const item of turn?.items ?? []) st.questions.observe(item, turn.id);
+    if (!st.turn) return;
+    const status = String(turn?.status ?? "completed");
+    if (status === "failed") {
+      this.finishTurn(st, "error", { code: "codex_error", message: String(turn?.error?.message ?? "Codex stopped with an error"), retryable: false });
+    } else if (status === "interrupted" || st.turn.interrupted) {
+      this.finishTurn(st, "interrupted");
+    } else {
+      this.finishTurn(st, "completed");
+    }
+    for (const [id, acc] of this.texts) if (acc.sessionId === st.id) this.texts.delete(id);
+    for (const [id, acc] of this.toolOutputs) if (acc.sessionId === st.id) this.toolOutputs.delete(id);
+  }
+
+  protected onItem(st: SessionState, turnId: string, item: any, done: boolean): void {
+    if (!item || typeof item.id !== "string") return;
+    const turn = this.replay ?? this.ensureTurnFor(st, turnId);
+    const id = item.id as string;
+    const upsert = (it: TimelineItem): void =>
+      void this.engine.upsertItem(st.id, turn, it, this.replay ? { silent: true } : undefined);
+    const existing = this.engine.getItem(st.id, turn, id);
+    const seq = existing?.seq ?? this.texts.get(id)?.seq ?? this.engine.allocateItemSeq(st.id, turn);
+    switch (item.type) {
+      case "userMessage": {
+        // Live, the adapter already recorded the user's message when it sent it; only history needs it.
+        if (!this.replay) return;
+        const parts = (Array.isArray(item.content) ? item.content : []).flatMap((c: any) =>
+          c?.type === "text" && typeof c.text === "string" && c.text ? [{ type: "text" as const, text: c.text }] : [],
+        );
+        if (parts.length > 0) upsert({ id, seq, type: "user", parts: displayParts(parts) });
+        return;
+      }
+      case "agentMessage":
+        if (done && typeof item.text === "string" && item.text.trim()) {
+          this.texts.delete(id);
+          upsert({ id, seq, type: "message", parts: [{ type: "text", text: item.text }] });
+        }
+        return;
+      case "reasoning": {
+        if (!done) return;
+        const text = [...(item.summary ?? []), ...(item.content ?? [])].join("\n").trim();
+        this.texts.delete(id);
+        if (text) upsert({ id, seq, type: "thinking", text });
+        return;
+      }
+      case "plan":
+        if (done && typeof item.text === "string") upsert({ id, seq, type: "message", parts: [{ type: "text", text: item.text }] });
+        return;
+      case "commandExecution": {
+        const pendingOutput = this.toolOutputs.get(id);
+        if (done) this.toolOutputs.delete(id);
+        const liveOutput = pendingOutput && pendingOutput.sessionId === st.id && pendingOutput.turnId === turn
+          ? pendingOutput.output
+          : existing && existing.type === "tool" && existing.output !== undefined
+            ? existing.output
+            : undefined;
+        upsert({
+          id,
+          seq,
+          type: "tool",
+          title: this.clipText(String(item.command ?? "Shell"), 120),
+          kind: "execute",
+          status: done ? (item.status === "completed" && (item.exitCode ?? 0) === 0 ? "completed" : "failed") : "in_progress",
+          input: { command: item.command, cwd: item.cwd },
+          ...(done
+            ? { output: { output: item.aggregatedOutput ?? "", exit_code: item.exitCode ?? null } }
+            : liveOutput !== undefined
+              ? { output: liveOutput }
+              : {}),
+        });
+        return;
+      }
+      case "fileChange": {
+        const changes: any[] = Array.isArray(item.changes) ? item.changes : [];
+        upsert({
+          id,
+          seq,
+          type: "tool",
+          title: changes.length === 1 ? `Edit ${changes[0].path}` : `Edit ${changes.length} files`,
+          kind: "edit",
+          status: done ? (item.status === "completed" ? "completed" : "failed") : "in_progress",
+          input: { paths: changes.map((c) => c.path) },
+          locations: changes.filter((c) => typeof c.path === "string" && c.path).map((c) => ({ path: c.path })),
+          diffs: changes.filter((c) => typeof c.path === "string" && c.path).map((c) => ({ path: c.path, new_text: String(c.diff ?? "") })),
+        });
+        return;
+      }
+      case "mcpToolCall":
+        upsert({
+          id,
+          seq,
+          type: "tool",
+          title: `${item.server}: ${item.tool}`,
+          kind: "mcp",
+          status: done ? (item.status === "completed" && !item.error ? "completed" : "failed") : "in_progress",
+          input: item.arguments,
+          ...(done ? { output: item.error ? { error: item.error.message } : item.result } : {}),
+        });
+        return;
+      case "dynamicToolCall":
+        upsert({
+          id,
+          seq,
+          type: "tool",
+          title: String(item.tool ?? "Tool"),
+          kind: "other",
+          status: done ? (item.success === false ? "failed" : "completed") : "in_progress",
+          input: item.arguments,
+          ...(done ? { output: item.contentItems } : {}),
+        });
+        return;
+      case "webSearch":
+        upsert({
+          id,
+          seq,
+          type: "tool",
+          title: this.clipText(`Search ${String(item.query ?? "")}`.trim(), 120),
+          kind: "search",
+          status: done ? "completed" : "in_progress",
+          input: { query: item.query },
+        });
+        return;
+      case "imageView":
+        upsert({ id, seq, type: "tool", title: `View ${String(item.path ?? "image")}`, kind: "read", status: "completed", input: { path: item.path } });
+        return;
+      case "contextCompaction": {
+        const completed = done || existing?.ext?.["aap/status"] === "completed";
+        const tokensBefore = !this.replay ? st.pendingCompactTokensBefore : undefined;
+        const tokensAfter = done && !this.replay ? this.engine.getSession(st.id).usage?.context_used_tokens : undefined;
+        const ext =
+          tokensBefore != null && tokensAfter != null
+            ? { ...(existing?.ext ?? {}), "aa/compaction": { tokens_before: tokensBefore, tokens_after: tokensAfter } }
+            : existing?.ext;
+        upsert({
+          id,
+          seq,
+          type: "notice",
+          kind: "compaction",
+          title: completed ? "Context compacted" : "Compacting context",
+          ext: { ...ext, "aap/status": completed ? "completed" : "running" },
+        });
+        return;
+      }
+      default:
+        return;
+    }
+  }
+
+  async getAgents(_p: Record<string, never>, _c: CallOptions): Promise<{ agents: AgentDescriptor[] }> {
+    return { agents: this.engine.getAgents() };
+  }
+
+  watchAgents(_p: Record<string, never>, ctx: CallOptions): AsyncIterable<AgentsWatchEvent> {
+    return this.engine.watchAgents(ctx.signal);
+  }
+
+  async authenticate(): Promise<AuthenticateResult> {
+    return { status: "authenticated" };
+  }
+
+  async inspectContext(params: InspectContextRequest, _ctx: CallOptions): Promise<InspectContextResponse> {
+    const catalog = await this.loadCatalog();
+    const selections = buildCodexPreSessionSelections(catalog, params.draft_selections ?? {});
+    return {
+      agent: this.agentRef(),
+      capabilities: buildCodexCapabilities({ running: false }),
+      selections,
+      commands: buildCodexCommands({ running: false, exists: false }),
+    };
+  }
+
+  protected listedAt = 0;
+  protected listInflight: Promise<void> | null = null;
+  protected supportsRecencySortKey = true;
+
+  protected toOptionalIso(ts: unknown): string | undefined {
+    if (typeof ts === "number" && Number.isFinite(ts)) {
+      return new Date(ts < 1e12 ? ts * 1000 : ts).toISOString();
+    }
+    if (typeof ts === "string" && ts.trim()) {
+      const parsed = Date.parse(ts);
+      if (Number.isFinite(parsed)) return new Date(parsed).toISOString();
+    }
+    return undefined;
+  }
+
+  protected toIso(ts: unknown, fallbackIso?: string): string {
+    return this.toOptionalIso(ts) ?? fallbackIso ?? new Date().toISOString();
+  }
+
+  /**
+   * Codex bumps `thread.updatedAt` to wall-clock NOW whenever `thread/resume` writes a
+   * `thread_settings_applied` event to the rollout, even without any new user/assistant turn.
+   * `thread.recencyAt` is Codex's dedicated sidebar recency timestamp and only moves on actual
+   * conversation activity; fall back to `thread.updatedAt` on older servers that omit `recencyAt`.
+   */
+  protected threadActivityIso(thread: any): string | undefined {
+    if (!thread || typeof thread !== "object") return undefined;
+    return this.toOptionalIso(thread.recencyAt) ?? this.toOptionalIso(thread.updatedAt);
+  }
+
+  protected clipText(text: string, max: number): string {
+    const one = text.replace(/\s+/gu, " ").trim();
+    return one.length > max ? `${one.slice(0, max - 1)}…` : one;
+  }
+
+  protected threadTitle(thread: { name?: unknown; preview?: unknown }, cwd?: string): string | undefined;
+  protected threadTitle(thread: { name?: unknown; preview?: unknown }, cwd: string | undefined, fallback: string): string;
+  protected threadTitle(thread: { name?: unknown; preview?: unknown }, cwd?: string, fallback?: string): string | undefined {
+    if (typeof thread.name === "string" && thread.name.trim()) {
+      return this.clipText(thread.name, 80);
+    }
+    if (typeof thread.preview === "string" && thread.preview.trim()) {
+      const sanitized = sanitizePreviewTitle(thread.preview, cwd);
+      if (sanitized) return this.clipText(sanitized, 80);
+    }
+    return fallback;
+  }
+
+  protected newState(id: ID, cwd: string, exists: boolean, resumed = false, lockedByOtherWriter = false): SessionState {
+    const st: SessionState = {
+      id,
+      questions: new AsyncQuestions(this.engine, id, this.options.hasInteractionReceipt),
+      threadId: exists ? id : "",
+      cwd,
+      mode: this.catalog?.defaultMode ?? "default",
+      exists,
+      resumed,
+      lockedByOtherWriter,
+      resuming: null,
+      syncing: null,
+      hydration: null,
+      turn: null,
+      compacting: false,
+    };
+    this.states.set(id, st);
+    return st;
+  }
+
+  protected markLocked(st: SessionState): void {
+    st.resumed = false;
+    if (!st.lockedByOtherWriter) {
+      st.lockedByOtherWriter = true;
+      if (this.engine.hasSession(st.id)) this.syncHeader(st);
+    }
+  }
+
+  protected applyThreadReadMeta(st: SessionState, thread: any): Partial<Session> {
+    const patch: Partial<Session> = {};
+    if (!thread || typeof thread !== "object") return patch;
+    if (typeof thread.cwd === "string" && thread.cwd) {
+      st.cwd = canonicalCwd(thread.cwd);
+      patch.cwd = st.cwd;
+    }
+    if (!st.model && typeof thread.model === "string" && thread.model) st.model = thread.model;
+    if (!st.effort && typeof thread.reasoningEffort === "string" && thread.reasoningEffort) st.effort = thread.reasoningEffort;
+    if (thread.name) st.autoTitle = undefined;
+    const resolvedTitle = this.threadTitle(thread, st.cwd);
+    if (resolvedTitle) {
+      patch.title = resolvedTitle;
+    }
+    const activityIso = this.threadActivityIso(thread);
+    if (activityIso !== undefined) {
+      patch.updated_at = activityIso;
+    }
+    return patch;
+  }
+
+  protected applyResumeMeta(st: SessionState, res: ThreadResumeResult): void {
+    const cwd = res.cwd ?? res.thread?.cwd;
+    if (typeof cwd === "string" && cwd) st.cwd = canonicalCwd(cwd);
+    if (!st.model && typeof res.model === "string" && res.model) st.model = res.model;
+    if (!st.effort && typeof res.reasoningEffort === "string" && res.reasoningEffort) st.effort = res.reasoningEffort;
+    if (!st.modeOverridden) {
+      const mode = modeFromResume(res);
+      if (mode) st.mode = mode;
+    }
+  }
+
+  /**
+   * Ensures `codex app-server` currently has `st.threadId` loaded in memory via `thread/resume`.
+   * Returns the resume payload when a `thread/resume` RPC ran, or `null` when already resumed or unsupported.
+   */
+  protected async ensureResumed(
+    st: SessionState,
+    opts: { force?: boolean; excludeTurns?: boolean } = {},
+  ): Promise<ThreadResumeResult | null> {
+    if (!st.exists || !st.threadId) return null;
+    if (st.resumed && !opts.force) return null;
+    if (st.resuming) {
+      const pending = await st.resuming;
+      if (st.resumed && !opts.force) return pending;
+    }
+    const req = (async (): Promise<ThreadResumeResult | null> => {
+      try {
+        const res = await this.rpc.request<ThreadResumeResult>("thread/resume", {
+          threadId: st.threadId,
+          ...(opts.excludeTurns ? { excludeTurns: true } : {}),
+        });
+        st.resumed = true;
+        st.lockedByOtherWriter = false;
+        this.applyResumeMeta(st, res);
+        return res;
+      } catch (err) {
+        if (isMethodUnsupportedError(err)) return null;
+        throw err;
+      }
+    })();
+    st.resuming = req;
+    try {
+      return await req;
+    } finally {
+      if (st.resuming === req) st.resuming = null;
+    }
+  }
+
+  /**
+   * Runs an app-server RPC that requires the thread to be loaded in memory.
+   * Even a previously resumed thread can be unloaded at any time by `codex app-server`; on an unloaded/not-found
+   * error, this transparently re-resumes the thread once and retries `fn`.
+   */
+  protected async withResumedThread<T>(
+    st: SessionState,
+    fn: () => Promise<T>,
+    opts: { eager?: boolean } = {},
+  ): Promise<T> {
+    const eager = opts.eager ?? true;
+    try {
+      if (eager && st.exists && !st.resumed) {
+        await this.ensureResumed(st, { excludeTurns: true });
+      }
+      return await fn();
+    } catch (err) {
+      if (isThreadLockedError(err)) {
+        this.markLocked(st);
+        throw lockedByOtherWriterError();
+      }
+      if (!st.exists || !isThreadUnloadedError(err)) throw err;
+      st.resumed = false;
+      try {
+        const resumed = await this.ensureResumed(st, { force: true, excludeTurns: true });
+        if (!resumed) throw err;
+        return await fn();
+      } catch (retryErr) {
+        if (isThreadLockedError(retryErr)) {
+          this.markLocked(st);
+          throw lockedByOtherWriterError();
+        }
+        throw retryErr;
+      }
+    }
+  }
+
+  protected selectionsFor(st: SessionState): Selection[] {
+    return buildCodexPreSessionSelections(this.catalog ?? { models: [], profiles: [] }, {
+      ...(st.model ? { model: st.model } : {}),
+      ...(st.effort ? { effort: st.effort } : {}),
+      mode: st.mode,
+    });
+  }
+
+  protected sessionFromThread(t: any, st: SessionState): Session {
+    const createdAt = this.toIso(t.createdAt ?? t.created);
+    const updatedAt = this.threadActivityIso(t) ?? createdAt;
+    const cwd = t.cwd ? canonicalCwd(String(t.cwd)) : st.cwd;
+    return {
+      id: String(t.id),
+      agent: this.agentRef(),
+      native_session_id: String(t.id),
+      title: this.threadTitle(t, cwd, "Untitled"),
+      cwd,
+      ...(t.gitInfo?.branch ? { branch: String(t.gitInfo.branch) } : {}),
+      status: "idle",
+      created_at: createdAt,
+      updated_at: updatedAt,
+      capabilities: buildCodexCapabilities({ running: false, locked: st.lockedByOtherWriter }),
+      selections: this.selectionsFor(st),
+      commands: buildCodexCommands({ running: false, exists: st.exists, locked: st.lockedByOtherWriter }),
+      actions: this.sessionActions(st),
+    };
+  }
+
+  /**
+   * What the session offers beyond messaging. `thread/archive` is the Codex app-server's own archive, so archiving
+   * here is the same thing `codex archive` does.
+   */
+  protected sessionActions(st: SessionState): SessionAction[] {
+    if (!st.exists) return [];
+    const disabledReason = st.lockedByOtherWriter
+      ? CODEX_LOCKED_REASON
+      : st.turn || st.compacting
+        ? "turn_running"
+        : undefined;
+    return [
+      {
+        id: "archive",
+        label: "Archive conversation",
+        description: "Archive this conversation in Codex",
+        kind: "button",
+        ...(disabledReason ? { disabled: true, disabled_reason: disabledReason } : {}),
+      },
+    ];
+  }
+  protected async requestThreadListPage(
+    cursor: string | null,
+  ): Promise<{ data?: any[]; nextCursor?: string | null }> {
+    try {
+      return await this.rpc.request("thread/list", {
+        limit: 100,
+        archived: false,
+        ...(this.supportsRecencySortKey ? { sortKey: "recency_at" } : {}),
+        ...(cursor ? { cursor } : {}),
+      });
+    } catch (err) {
+      if (this.supportsRecencySortKey && cursor === null && isSortKeyUnsupportedError(err)) {
+        this.supportsRecencySortKey = false;
+        return await this.rpc.request("thread/list", {
+          limit: 100,
+          archived: false,
+        });
+      }
+      throw err;
+    }
+  }
+
+  /** Picks up threads from `thread/list`, including ones the Codex CLI or app created outside the adapter. */
+  protected async refreshSessions(force = false): Promise<void> {
+    if (!force && Date.now() - this.listedAt < 3000) return;
+    if (this.listInflight) return this.listInflight;
+    this.listInflight = (async () => {
+      try {
+        let cursor: string | null = null;
+        let seen = 0;
+        do {
+          const page = await this.requestThreadListPage(cursor);
+          for (const t of page.data ?? []) {
+            seen += 1;
+            const known = this.states.get(String(t.id));
+            if (!known) {
+              const st = this.newState(String(t.id), t.cwd ? canonicalCwd(String(t.cwd)) : this.defaultCwd, true);
+              st.model = typeof t.model === "string" ? t.model : undefined;
+              st.effort = typeof t.reasoningEffort === "string" ? t.reasoningEffort : undefined;
+              this.engine.registerSession(this.sessionFromThread(t, st));
+              continue;
+            }
+            known.exists = true;
+            if (t.name) known.autoTitle = undefined;
+            if (known.turn) continue;
+            const cur = this.engine.getSession(known.id);
+            const title =
+              !t.name && known.autoTitle === "sampling"
+                ? cur.title
+                : this.threadTitle(t, t.cwd ? canonicalCwd(String(t.cwd)) : known.cwd, "Untitled");
+            const nextUpdatedAt = this.threadActivityIso(t) ?? cur.updated_at;
+            if (cur.title !== title || cur.updated_at !== nextUpdatedAt) {
+              this.engine.updateSession(known.id, (prev) => ({ ...prev, title, updated_at: nextUpdatedAt }));
+            }
+          }
+          cursor = page.nextCursor ?? null;
+        } while (cursor && seen < 300);
+        this.listedAt = Date.now();
+      } finally {
+        this.listInflight = null;
+      }
+    })();
+    return this.listInflight;
+  }
+
+  async getSessions(
+    params: { agent?: string; cwd?: string; cursor?: string; limit?: number; summary_only?: boolean },
+    _ctx: CallOptions,
+  ): Promise<{ sessions: Session[]; next_cursor?: string }> {
+    await this.refreshSessions().catch(() => undefined);
+    return {
+      sessions: this.engine.listSessions({
+        ...(params.agent ? { agent: params.agent } : {}),
+        ...(params.cwd ? { cwd: canonicalCwd(params.cwd) } : {}),
+        ...(params.limit !== undefined ? { limit: params.limit } : {}),
+        ...(params.summary_only !== undefined ? { summaryOnly: params.summary_only } : {}),
+      }),
+    };
+  }
+
+  async *watchSessions(
+    params: { agent?: string; cwd?: string; summary_only?: boolean },
+    ctx: CallOptions,
+  ): AsyncIterable<SessionsWatchEvent> {
+    await this.refreshSessions().catch(() => undefined);
+    yield* this.engine.watchSessions(
+      {
+        ...(params.agent ? { agent: params.agent } : {}),
+        ...(params.cwd ? { cwd: canonicalCwd(params.cwd) } : {}),
+        ...(params.summary_only !== undefined ? { summaryOnly: params.summary_only } : {}),
+      },
+      ctx.signal,
+    );
+  }
+
+  async getSession(params: { session_id: ID }, _ctx: CallOptions): Promise<{ session: Session }> {
+    const st = await this.resolveState(params.session_id);
+    return { session: this.engine.getSession(st.id) };
+  }
+
+  async createSession(params: CreateSessionRequest, ctx: CallOptions): Promise<CreateSessionResponse> {
+    const requestId = params.client_request_id;
+    if (!requestId) {
+      return this.completeCreateSession(await this.createThread(params), params, ctx);
+    }
+
+    const request = this.createRequests.get(requestId) ?? {};
+    if (request.response) return structuredClone(request.response);
+    if (request.pending) return structuredClone(await request.pending);
+
+    request.pending = Promise.resolve().then(async () => {
+      // Remember the thread even if accepting initial_send fails after creation.
+      request.sessionId ??= await this.createThread(params);
+      const response = await this.completeCreateSession(request.sessionId, params, ctx);
+      request.response = structuredClone(response);
+      return response;
+    });
+    this.createRequests.set(requestId, request);
+
+    try {
+      return await request.pending;
+    } finally {
+      delete request.pending;
+      if (request.sessionId === undefined) this.createRequests.delete(requestId);
+      for (const [id, entry] of this.createRequests) {
+        if (this.createRequests.size <= 128) break;
+        if (!entry.pending) this.createRequests.delete(id);
+      }
+    }
+  }
+
+  private async createThread(params: CreateSessionRequest): Promise<ID> {
+    const catalog = await this.loadCatalog();
+    const cwd = params.cwd ? canonicalCwd(params.cwd) : this.defaultCwd;
+    const wantedModel = params.selections?.model;
+    // The session id is the thread id, so notifications, listings and other processes all agree on it.
+    const started = await this.rpc.request<{ thread: { id: string; name?: string | null } }>("thread/start", {
+      cwd,
+      ...(typeof wantedModel === "string" ? { model: wantedModel } : {}),
+    });
+    const id = String(started.thread.id);
+    const st = this.newState(id, cwd, true, true);
+    if (this.options.shouldAutoTitle && !params.title && !started.thread.name) st.autoTitle = "pending";
+    const selections = buildCodexPreSessionSelections(catalog, params.selections ?? {});
+    const pick = (sid: string): string | undefined => {
+      const value = selections.find((s) => s.id === sid)?.value;
+      return typeof value === "string" ? value : undefined;
+    };
+    st.model = pick("model");
+    st.effort = pick("effort");
+    st.mode = pick("mode") ?? this.catalog?.defaultMode ?? "default";
+    st.modeOverridden = true;
+    st.hydration = Promise.resolve();
+    this.engine.registerSession({
+      id,
+      agent: this.agentRef(),
+      native_session_id: id,
+      title: params.title ?? started.thread.name ?? "New conversation",
+      cwd: st.cwd,
+      status: "idle",
+      created_at: new Date().toISOString(),
+      updated_at: new Date().toISOString(),
+      capabilities: buildCodexCapabilities({ running: false }),
+      selections,
+      commands: buildCodexCommands({ running: false, exists: true }),
+      actions: this.sessionActions(st),
+    });
+    return id;
+  }
+
+  private async completeCreateSession(id: ID, params: CreateSessionRequest, ctx: CallOptions): Promise<CreateSessionResponse> {
+    let sendResult: SendResult | undefined;
+    if (params.initial_send) {
+      sendResult = await this.send(
+        {
+          session_id: id,
+          client_msg_id: params.initial_send.client_msg_id,
+          parts: params.initial_send.parts,
+          ...(params.initial_send.command ? { command: params.initial_send.command } : {}),
+          ...(params.initial_send.delivery ? { delivery: params.initial_send.delivery } : {}),
+        },
+        ctx,
+      );
+    }
+    return { session: this.engine.getSession(id), ...(sendResult ? { send_result: sendResult } : {}) };
+  }
+
+  protected state(sessionId: ID): SessionState {
+    const st = this.states.get(sessionId);
+    if (!st) throw new AapError("not_found", `Session not found: ${sessionId}`);
+    return st;
+  }
+
+  /**
+   * Resolves a session even on cold open (before `getSessions` ran, after idle wake, or for threads outside
+   * `thread/list`'s cap / archived threads) by refreshing the list and falling back to read-only `thread/read`
+   * (using `thread/resume` only when `thread/read` is unsupported or lacks projected turns).
+   */
+  protected async resolveState(sessionId: ID): Promise<SessionState> {
+    const known = this.states.get(sessionId);
+    if (known) return known;
+
+    await this.refreshSessions(true).catch(() => undefined);
+    const afterList = this.states.get(sessionId);
+    if (afterList) return afterList;
+
+    return this.resolveStateDirect(sessionId);
+  }
+
+  protected resolveStateDirect(sessionId: ID): Promise<SessionState> {
+    const inflight = this.resolving.get(sessionId);
+    if (inflight) return inflight;
+    const promise = (async (): Promise<SessionState> => {
+      let resumedRes: ThreadResumeResult | null = null;
+      let thread: any = null;
+      let wasResumed = false;
+      let lockedByOtherWriter = false;
+      let needResumeFallback = false;
+      let readUnsupported = false;
+
+      try {
+        const read = await this.rpc.request<{ thread?: any }>("thread/read", {
+          threadId: sessionId,
+          includeTurns: true,
+        });
+        thread = read?.thread ?? null;
+        if (thread) {
+          const readTurns = Array.isArray(thread.turns) ? thread.turns : undefined;
+          const hasExpectedHistory = typeof thread.preview === "string" && thread.preview.trim().length > 0;
+          if (!readTurns || (readTurns.length === 0 && hasExpectedHistory)) {
+            needResumeFallback = true;
+          }
+        }
+      } catch (readErr) {
+        if (isMethodUnsupportedError(readErr)) {
+          readUnsupported = true;
+          needResumeFallback = true;
+        } else if (isRolloutMissingError(readErr) || isThreadUnloadedError(readErr)) {
+          throw new AapError("not_found", `Session not found: ${sessionId}`);
+        } else {
+          throw AapError.fromUnknown(readErr);
+        }
+      }
+
+      if (needResumeFallback) {
+        try {
+          resumedRes = await this.rpc.request<ThreadResumeResult>("thread/resume", { threadId: sessionId });
+          if (resumedRes?.thread) {
+            thread = resumedRes.thread;
+            wasResumed = true;
+          }
+        } catch (err) {
+          if (isThreadLockedError(err)) {
+            lockedByOtherWriter = true;
+          } else if (isRolloutMissingError(err) || isThreadUnloadedError(err)) {
+            if (!thread) throw new AapError("not_found", `Session not found: ${sessionId}`);
+          } else if (readUnsupported && !isMethodUnsupportedError(err)) {
+            throw AapError.fromUnknown(err);
+          }
+        }
+      }
+
+      if (!thread) throw new AapError("not_found", `Session not found: ${sessionId}`);
+
+      const existing = this.states.get(sessionId);
+      if (existing) {
+        existing.exists = true;
+        existing.lockedByOtherWriter = lockedByOtherWriter;
+        let metaPatch: Partial<Session> = {};
+        if (wasResumed) {
+          existing.resumed = true;
+          if (resumedRes) this.applyResumeMeta(existing, resumedRes);
+          metaPatch = this.applyThreadReadMeta(existing, thread);
+        } else {
+          existing.resumed = false;
+          metaPatch = this.applyThreadReadMeta(existing, thread);
+        }
+        this.syncHeader(existing, metaPatch);
+        return existing;
+      }
+
+      const cwd =
+        typeof (resumedRes?.cwd ?? thread.cwd) === "string" && (resumedRes?.cwd ?? thread.cwd)
+          ? canonicalCwd(String(resumedRes?.cwd ?? thread.cwd))
+          : this.defaultCwd;
+      const st = this.newState(sessionId, cwd, true, wasResumed, lockedByOtherWriter);
+      if (resumedRes) {
+        this.applyResumeMeta(st, resumedRes);
+      } else {
+        st.model = typeof thread.model === "string" ? thread.model : undefined;
+        st.effort = typeof thread.reasoningEffort === "string" ? thread.reasoningEffort : undefined;
+      }
+      this.engine.registerSession(this.sessionFromThread({ ...thread, id: sessionId, cwd: st.cwd }, st));
+      if (Array.isArray(thread.turns)) {
+        this.replayTurns(st, thread.turns);
+        st.hydration = Promise.resolve();
+      }
+      return st;
+    })().finally(() => {
+      if (this.resolving.get(sessionId) === promise) this.resolving.delete(sessionId);
+    });
+    this.resolving.set(sessionId, promise);
+    return promise;
+  }
+
+  async renameSession(params: { session_id: ID; title: string }, _ctx: CallOptions): Promise<{ session: Session }> {
+    const st = await this.resolveState(params.session_id);
+    if (st.lockedByOtherWriter) throw lockedByOtherWriterError();
+    const title = params.title.trim();
+    if (!title) throw new AapError("invalid_argument", "Title must not be empty");
+    st.autoTitle = undefined;
+    if (st.exists) {
+      await this.withResumedThread(
+        st,
+        () => this.rpc.request("thread/name/set", { threadId: st.threadId, name: title }),
+        { eager: false },
+      );
+    }
+    return { session: this.engine.updateSession(st.id, (cur) => ({ ...cur, title })) };
+  }
+
+  async deleteSession(params: { session_id: ID }, _ctx: CallOptions): Promise<{ ok: true }> {
+    const st = await this.resolveState(params.session_id);
+    if (st.lockedByOtherWriter) throw lockedByOtherWriterError();
+    if (st.turn || st.compacting) throw new AapError("busy", "A turn is running; interrupt it before deleting the conversation");
+    if (st.exists) {
+      try {
+        await this.rpc.request("thread/delete", { threadId: st.threadId });
+      } catch (err) {
+        if (isThreadLockedError(err)) {
+          this.markLocked(st);
+          throw lockedByOtherWriterError();
+        }
+        if (!isRolloutMissingError(err)) throw err;
+      }
+    }
+    this.cancelPending(st.id);
+    this.states.delete(st.id);
+    this.engine.deleteSession(st.id);
+    return { ok: true };
+  }
+
+  async forkSession(
+    params: { session_id: ID; upto_turn_id?: ID; title?: string },
+    _ctx: CallOptions,
+  ): Promise<{ session: Session }> {
+    const st = await this.resolveState(params.session_id);
+    if (st.lockedByOtherWriter) throw lockedByOtherWriterError();
+    if (st.turn || st.compacting) throw new AapError("busy", "A turn is running; wait for it to finish before forking");
+    if (!st.exists) throw new AapError("invalid_argument", "Nothing to fork: the conversation has no messages yet");
+    const res = await this.withResumedThread(
+      st,
+      () =>
+        this.rpc.request<{ thread: any }>("thread/fork", {
+          threadId: st.threadId,
+          ...(params.upto_turn_id ? { lastTurnId: params.upto_turn_id } : {}),
+          excludeTurns: true,
+        }),
+      { eager: false },
+    );
+    const forkedId = String(res.thread.id);
+    const source = this.engine.getSession(st.id);
+    const title = params.title ?? `${source.title} (fork)`;
+    const next = this.newState(forkedId, st.cwd, true, true);
+    next.model = st.model;
+    next.effort = st.effort;
+    next.mode = st.mode;
+    next.modeOverridden = st.modeOverridden;
+    await this.withResumedThread(
+      next,
+      () => this.rpc.request("thread/name/set", { threadId: forkedId, name: title }),
+      { eager: false },
+    );
+    const now = new Date().toISOString();
+    this.engine.registerSession({
+      ...source,
+      id: forkedId,
+      native_session_id: forkedId,
+      title,
+      status: "idle",
+      created_at: now,
+      updated_at: now,
+      capabilities: buildCodexCapabilities({ running: false }),
+      selections: this.selectionsFor(next),
+      commands: buildCodexCommands({ running: false, exists: true }),
+      usage: undefined,
+      forked_from: { session_id: st.id, ...(params.upto_turn_id ? { turn_id: params.upto_turn_id } : {}) },
+    });
+    return { session: this.engine.getSession(forkedId) };
+  }
+
+  async rewindSession(): Promise<{ epoch: string }> {
+    throw new AapError("unsupported_capability", "Codex does not support file rewind");
+  }
+
+  async runSessionAction(
+    params: { session_id: ID; action_id: string; input?: string },
+    _ctx: CallOptions,
+  ): Promise<RunSessionActionResponse> {
+    // Unarchive needs no session state: an archived thread is not in `thread/list`, so resolving one would fail.
+    if (params.action_id === "unarchive") {
+      await this.rpc.request("thread/unarchive", { threadId: params.session_id });
+      await this.refreshSessions(true).catch(() => undefined);
+      const restored = this.states.get(params.session_id);
+      if (!restored) throw new AapError("not_found", `Session not found: ${params.session_id}`);
+      return { session: this.engine.getSession(params.session_id) };
+    }
+    const st = await this.resolveState(params.session_id);
+    if (params.action_id === "archive") {
+      if (st.lockedByOtherWriter) throw lockedByOtherWriterError();
+      const cur = this.engine.getSession(st.id);
+      if (st.turn || st.compacting || cur.status === "running" || cur.status === "waiting_interaction") {
+        throw new AapError("busy", "Wait for the running turn to finish before archiving");
+      }
+      if (st.exists) {
+        try {
+          await this.rpc.request("thread/archive", { threadId: st.threadId });
+        } catch (err) {
+          if (isThreadLockedError(err)) {
+            this.markLocked(st);
+            throw lockedByOtherWriterError();
+          }
+          if (!isRolloutMissingError(err)) throw err;
+        }
+      }
+      this.cancelPending(st.id);
+      this.states.delete(st.id);
+      this.engine.deleteSession(st.id);
+      return { deleted: true, notice: "Conversation archived" };
+    }
+    if (params.action_id === "compact_context") {
+      await this.runCommand(
+        { session_id: st.id, command_id: "compact", ...(params.input ? { args: params.input } : {}) },
+        _ctx,
+      );
+      return {};
+    }
+    if (params.action_id !== "reload") {
+      throw new AapError("unsupported_capability", `Unknown session action: ${params.action_id}`);
+    }
+    const isSilentPoll = params.input === "poll";
+    const cur = this.engine.getSession(st.id);
+    if (st.turn || st.compacting || cur.status === "running" || cur.status === "waiting_interaction") {
+      if (isSilentPoll) return { session: cur };
+      throw new AapError("busy", "Wait for the running turn to finish before reloading");
+    }
+    await this.syncThreadState(st, { forceEmit: !isSilentPoll, clearSlots: !isSilentPoll });
+    return { session: this.engine.getSession(st.id) };
+  }
+
+  async getSnapshot(
+    params: { session_id: ID; max_turns?: number; include_commands?: boolean; slot_kinds?: SlotKind[] },
+    _ctx: CallOptions,
+  ): Promise<Snapshot> {
+    const st = await this.resolveState(params.session_id);
+    await this.ensureHydrated(st);
+    this.flush();
+    return this.engine.getSnapshot(st.id, params.max_turns ?? 50, {
+      ...(params.include_commands !== undefined ? { includeCommands: params.include_commands } : {}),
+      ...(params.slot_kinds !== undefined ? { slotKinds: params.slot_kinds } : {}),
+    });
+  }
+
+  async getTimeline(
+    params: { session_id: ID; slot_id?: ID; epoch?: string; before_turn_seq?: number; max_turns: number },
+    _ctx: CallOptions,
+  ): Promise<TimelineSlice> {
+    const st = await this.resolveState(params.session_id);
+    await this.ensureHydrated(st);
+    this.flush();
+    return this.engine.getTimeline({
+      session_id: st.id,
+      ...(params.slot_id !== undefined ? { slot_id: params.slot_id } : {}),
+      ...(params.epoch !== undefined ? { epoch: params.epoch } : {}),
+      ...(params.before_turn_seq !== undefined ? { before_turn_seq: params.before_turn_seq } : {}),
+      max_turns: params.max_turns,
+    });
+  }
+
+  async *watchSession(
+    params: { session_id: ID; max_turns?: number; include_commands?: boolean; slot_kinds?: SlotKind[] },
+    ctx: CallOptions,
+  ): AsyncIterable<WatchEvent> {
+    const st = await this.resolveState(params.session_id);
+    const alreadyHydrated = st.hydration !== null;
+    await this.ensureHydrated(st);
+    if (st.exists && !st.turn && !st.compacting && alreadyHydrated) {
+      if (st.lockedByOtherWriter || !st.resumed) {
+        await this.syncThreadState(st, { forceEmit: false }).catch(() => undefined);
+      }
+    }
+    yield* this.engine.watchSession(st.id, params.max_turns ?? 50, ctx.signal, {
+      ...(params.include_commands !== undefined ? { includeCommands: params.include_commands } : {}),
+      ...(params.slot_kinds !== undefined ? { slotKinds: params.slot_kinds } : {}),
+    });
+  }
+
+  async getCommands(params: { session_id: ID }, _ctx: CallOptions): Promise<{ commands: Command[] }> {
+    const st = await this.resolveState(params.session_id);
+    await this.ensureHydrated(st);
+    return { commands: this.engine.getCommands(st.id) };
+  }
+
+  async getSlots(params: { session_id: ID; kinds?: SlotKind[] }, _ctx: CallOptions): Promise<{ slots: SlotSummary[] }> {
+    const st = await this.resolveState(params.session_id);
+    await this.ensureHydrated(st);
+    return { slots: this.engine.getSlots(st.id, params.kinds) };
+  }
+
+  async *watchSlots(
+    params: { session_id: ID; kinds?: SlotKind[] },
+    ctx: CallOptions,
+  ): AsyncIterable<SlotsWatchEvent> {
+    const st = await this.resolveState(params.session_id);
+    await this.ensureHydrated(st);
+    yield* this.engine.watchSlots(st.id, params.kinds, ctx.signal);
+  }
+
+  async getSlot(params: { session_id: ID; slot_id: ID; max_turns?: number }, _ctx: CallOptions): Promise<SlotSnapshot> {
+    const st = await this.resolveState(params.session_id);
+    await this.ensureHydrated(st);
+    return this.engine.getSlotSnapshot(st.id, params.slot_id, params.max_turns ?? 50);
+  }
+
+  async *watchSlot(
+    params: { session_id: ID; slot_id: ID; max_turns?: number },
+    ctx: CallOptions,
+  ): AsyncIterable<SlotWatchEvent> {
+    const st = await this.resolveState(params.session_id);
+    await this.ensureHydrated(st);
+    yield* this.engine.watchSlot(st.id, params.slot_id, params.max_turns ?? 50, ctx.signal);
+  }
+
+  protected ensureHydrated(st: SessionState): Promise<void> {
+    if (!st.hydration) {
+      st.hydration = this.hydrate(st).catch((err: unknown) => {
+        st.hydration = null;
+        throw AapError.fromUnknown(err);
+      });
+    }
+    return st.hydration;
+  }
+
+  /** Set while a stored thread is replayed into the timeline: the turn being filled. */
+  protected replay: ID | null = null;
+
+  protected mapHistoryItem(item: any, seq: number, done: boolean): TimelineItem | null {
+    if (!item || typeof item.id !== "string") return null;
+    const id = item.id as string;
+    switch (item.type) {
+      case "userMessage": {
+        const parts = (Array.isArray(item.content) ? item.content : []).flatMap((c: any) =>
+          c?.type === "text" && typeof c.text === "string" && c.text ? [{ type: "text" as const, text: c.text }] : [],
+        );
+        return parts.length > 0 ? { id, seq, type: "user", parts: displayParts(parts) } : null;
+      }
+      case "agentMessage":
+        if (typeof item.text === "string" && item.text.trim()) {
+          return { id, seq, type: "message", parts: [{ type: "text", text: item.text }] };
+        }
+        return null;
+      case "reasoning": {
+        const text = [...(item.summary ?? []), ...(item.content ?? [])].join("\n").trim();
+        return text ? { id, seq, type: "thinking", text } : null;
+      }
+      case "plan":
+        return typeof item.text === "string" && (done || item.text.trim())
+          ? { id, seq, type: "message", parts: [{ type: "text", text: item.text }] }
+          : null;
+      case "commandExecution":
+        return {
+          id,
+          seq,
+          type: "tool",
+          title: this.clipText(String(item.command ?? "Shell"), 120),
+          kind: "execute",
+          status: done ? (item.status === "completed" && (item.exitCode ?? 0) === 0 ? "completed" : "failed") : "in_progress",
+          input: { command: item.command, cwd: item.cwd },
+          ...(done ? { output: { output: item.aggregatedOutput ?? "", exit_code: item.exitCode ?? null } } : {}),
+        };
+      case "fileChange": {
+        const changes: any[] = Array.isArray(item.changes) ? item.changes : [];
+        return {
+          id,
+          seq,
+          type: "tool",
+          title: changes.length === 1 ? `Edit ${changes[0].path}` : `Edit ${changes.length} files`,
+          kind: "edit",
+          status: done ? (item.status === "completed" ? "completed" : "failed") : "in_progress",
+          input: { paths: changes.map((c) => c.path) },
+          locations: changes.filter((c) => typeof c.path === "string" && c.path).map((c) => ({ path: c.path })),
+          diffs: changes.filter((c) => typeof c.path === "string" && c.path).map((c) => ({ path: c.path, new_text: String(c.diff ?? "") })),
+        };
+      }
+      case "mcpToolCall":
+        return {
+          id,
+          seq,
+          type: "tool",
+          title: `${item.server}: ${item.tool}`,
+          kind: "mcp",
+          status: done ? (item.status === "completed" && !item.error ? "completed" : "failed") : "in_progress",
+          input: item.arguments,
+          ...(done ? { output: item.error ? { error: item.error.message } : item.result } : {}),
+        };
+      case "dynamicToolCall":
+        return {
+          id,
+          seq,
+          type: "tool",
+          title: String(item.tool ?? "Tool"),
+          kind: "other",
+          status: done ? (item.success === false ? "failed" : "completed") : "in_progress",
+          input: item.arguments,
+          ...(done ? { output: item.contentItems } : {}),
+        };
+      case "webSearch":
+        return {
+          id,
+          seq,
+          type: "tool",
+          title: this.clipText(`Search ${String(item.query ?? "")}`.trim(), 120),
+          kind: "search",
+          status: done ? "completed" : "in_progress",
+          input: { query: item.query },
+        };
+      case "imageView":
+        return { id, seq, type: "tool", title: `View ${String(item.path ?? "image")}`, kind: "read", status: "completed", input: { path: item.path } };
+      case "contextCompaction":
+        return {
+          id, seq, type: "notice", kind: "compaction", title: "Context compacted",
+          ...(item.completedAtMs != null ? { ext: { "aap/status": "completed" } } : {}),
+        };
+      default:
+        return null;
+    }
+  }
+
+  protected materializeRawTurns(
+    turns: readonly any[],
+    allowInProgress = false,
+    prevTurns: readonly Turn[] = [],
+    fallbackIso?: string,
+  ): Turn[] {
+    const prevById = new Map(prevTurns.map((t) => [t.id, t]));
+    const out: Turn[] = [];
+    for (let turnSeq = 0; turnSeq < turns.length; turnSeq += 1) {
+      const t = turns[turnSeq];
+      const id = String(t.id);
+      const prev = prevById.get(id);
+      const turnInProgress = allowInProgress && (t.status === "inProgress" || t.status === "running");
+      const status: Turn["status"] =
+        t.status === "failed"
+          ? "error"
+          : t.status === "interrupted"
+            ? "interrupted"
+            : turnInProgress
+              ? "running"
+              : "completed";
+      const parsedStart = this.toOptionalIso(t.startedAt);
+      const parsedEnd = this.toOptionalIso(t.completedAt);
+      const startedAt = parsedStart ?? prev?.started_at ?? fallbackIso ?? new Date().toISOString();
+      const endedAt = turnInProgress
+        ? undefined
+        : parsedEnd ?? parsedStart ?? prev?.ended_at ?? startedAt;
+      const items: TimelineItem[] = [];
+      let itemSeq = 0;
+      for (const rawItem of t.items ?? []) {
+        const itemDone = !turnInProgress || (rawItem?.status !== "inProgress" && rawItem?.status !== "in_progress");
+        const mapped = this.mapHistoryItem(rawItem, itemSeq, itemDone);
+        if (mapped) {
+          items.push(mapped);
+          itemSeq += 1;
+        }
+      }
+      out.push({
+        id,
+        seq: turnSeq,
+        status,
+        started_at: startedAt,
+        ...(endedAt !== undefined ? { ended_at: endedAt } : {}),
+        ...(status === "error"
+          ? { error: { code: "codex_error", message: String(t.error?.message ?? "Codex stopped with an error"), retryable: false } }
+          : {}),
+        checkpoint: { files_restorable: false },
+        items,
+      });
+    }
+    return out;
+  }
+
+  protected replayTurns(st: SessionState, turns: readonly any[]): void {
+    st.questions.restore(turns);
+    const fallbackIso = this.engine.hasSession(st.id) ? this.engine.getSession(st.id).updated_at : undefined;
+    const materialized = this.materializeRawTurns(
+      turns,
+      st.lockedByOtherWriter || !st.resumed,
+      [],
+      fallbackIso,
+    );
+    for (const turn of materialized) {
+      this.engine.upsertTurn(
+        st.id,
+        {
+          ...turn,
+          seq: this.engine.allocateTurnSeq(st.id),
+        },
+        { silent: true, preserveUpdatedAt: true },
+      );
+    }
+  }
+
+  /**
+   * Synchronizes timeline and metadata from `codex app-server`.
+   * - When the session is unlocked, uses read-only `thread/read` so reloading or re-opening never mutates the
+   *   rollout file (`thread_settings_applied`) or acquires a writer lock.
+   * - When the session is already known to be locked by another Codex writer, probes `thread/resume` to detect
+   *   lock release and falls back to read-only `thread/read` while still locked.
+   * Updates the timeline atomically without blanking existing turns first; in silent mode (`forceEmit: false`),
+   * emits nothing when neither turns nor lock/metadata changed.
+   */
+  protected syncThreadState(
+    st: SessionState,
+    opts: { forceEmit?: boolean; clearSlots?: boolean } = {},
+  ): Promise<{ unlocked: boolean; changed: boolean }> {
+    if (st.syncing) return st.syncing;
+    const task = (async (): Promise<{ unlocked: boolean; changed: boolean }> => {
+      if (!st.exists || st.turn || st.compacting) {
+        return { unlocked: false, changed: false };
+      }
+      const wasLocked = st.lockedByOtherWriter;
+      const prevModel = st.model;
+      const prevEffort = st.effort;
+      const prevTurns = this.engine.getTurns(st.id);
+      let rawTurns: any[] | undefined;
+      let readFallbackTurns: any[] | undefined;
+      let metaPatch: Partial<Session> = {};
+
+      if (wasLocked) {
+        try {
+          const resumed = await this.ensureResumed(st, { force: true, excludeTurns: false });
+          if (resumed && Array.isArray(resumed.thread?.turns)) {
+            rawTurns = resumed.thread.turns;
+            metaPatch = this.applyThreadReadMeta(st, resumed.thread);
+          }
+        } catch (err) {
+          if (isThreadLockedError(err)) {
+            st.lockedByOtherWriter = true;
+            st.resumed = false;
+          } else if (isRolloutMissingError(err) && prevTurns.length === 0) {
+            rawTurns = [];
+          } else {
+            throw err;
+          }
+        }
+      }
+
+      if (rawTurns === undefined) {
+        let readUnsupported = false;
+        try {
+          const res = await this.rpc.request<{ thread?: any }>("thread/read", {
+            threadId: st.threadId,
+            includeTurns: true,
+          });
+          if (res?.thread) {
+            metaPatch = this.applyThreadReadMeta(st, res.thread);
+            const readTurns = Array.isArray(res.thread.turns) ? res.thread.turns : undefined;
+            const hasExpectedHistory =
+              typeof res.thread.preview === "string" && res.thread.preview.trim().length > 0;
+            if (readTurns && (readTurns.length > 0 || !hasExpectedHistory || wasLocked)) {
+              rawTurns = readTurns;
+            } else {
+              readFallbackTurns = readTurns;
+            }
+          } else {
+            rawTurns = [];
+          }
+        } catch (err) {
+          if (isRolloutMissingError(err) && prevTurns.length === 0) {
+            rawTurns = [];
+          } else if (isMethodUnsupportedError(err) && !wasLocked) {
+            readUnsupported = true;
+          } else {
+            throw err;
+          }
+        }
+
+        if (rawTurns === undefined && !wasLocked) {
+          try {
+            const resumed = await this.ensureResumed(st, { force: true, excludeTurns: false });
+            if (resumed && Array.isArray(resumed.thread?.turns)) {
+              rawTurns = resumed.thread.turns;
+              metaPatch = this.applyThreadReadMeta(st, resumed.thread);
+            } else {
+              rawTurns = readFallbackTurns ?? [];
+            }
+          } catch (err) {
+            if (isThreadLockedError(err)) {
+              st.lockedByOtherWriter = true;
+              st.resumed = false;
+              rawTurns = prevTurns.length > 0 ? undefined : (readFallbackTurns ?? []);
+            } else if (isRolloutMissingError(err) && prevTurns.length === 0) {
+              rawTurns = [];
+            } else if (readUnsupported) {
+              throw err;
+            } else {
+              rawTurns = prevTurns.length > 0 ? undefined : (readFallbackTurns ?? []);
+            }
+          }
+        }
+      }
+
+      if (st.turn || st.compacting) {
+        return { unlocked: false, changed: false };
+      }
+
+      const cur = this.engine.getSession(st.id);
+      const nextTurns =
+        rawTurns !== undefined
+          ? this.materializeRawTurns(
+              rawTurns,
+              st.lockedByOtherWriter || !st.resumed,
+              prevTurns,
+              cur.updated_at,
+            )
+          : prevTurns;
+      const turnsChanged = rawTurns !== undefined && !turnsContentEqual(prevTurns, nextTurns);
+      const lockChanged = wasLocked !== st.lockedByOtherWriter;
+      const metaChanged =
+        st.model !== prevModel ||
+        st.effort !== prevEffort ||
+        (metaPatch.title !== undefined && metaPatch.title !== cur.title) ||
+        (metaPatch.updated_at !== undefined && metaPatch.updated_at !== cur.updated_at) ||
+        (metaPatch.cwd !== undefined && metaPatch.cwd !== cur.cwd);
+
+      if (opts.clearSlots) {
+        for (const slot of this.engine.getSnapshot(st.id, 0).slots) {
+          this.engine.deleteSlot(st.id, slot.id);
+        }
+      }
+      if (rawTurns) st.questions.restore(rawTurns);
+      if (opts.forceEmit || turnsChanged) {
+        this.engine.resetTimelineEpoch(st.id, nextTurns);
+      }
+      if (opts.forceEmit || lockChanged || metaChanged) {
+        this.syncHeader(st, metaPatch);
+      }
+      st.hydration = Promise.resolve();
+      return {
+        unlocked: wasLocked && !st.lockedByOtherWriter,
+        changed: turnsChanged || lockChanged || metaChanged,
+      };
+    })().finally(() => {
+      if (st.syncing === task) st.syncing = null;
+    });
+    st.syncing = task;
+    return task;
+  }
+
+  /**
+   * Loads a stored thread's turns via read-only `thread/read` so passively viewing a historical conversation
+   * never calls `thread/resume` (which appends `thread_settings_applied`, bumps `updatedAt`, and acquires an
+   * exclusive writer lock). Falls back to `thread/resume` only if `thread/read` is unsupported or returns an
+   * unprojected empty turn list for a thread that already has history.
+   */
+  protected async hydrate(st: SessionState): Promise<void> {
+    if (!st.exists || st.turn) return;
+    const prevModel = st.model;
+    const prevEffort = st.effort;
+    let turns: any[] | undefined;
+    let resumed: ThreadResumeResult | null = null;
+    let metaPatch: Partial<Session> = {};
+    let readUnsupported = false;
+
+    try {
+      const res = await this.rpc.request<{ thread?: any }>("thread/read", {
+        threadId: st.threadId,
+        includeTurns: true,
+      });
+      if (res?.thread) {
+        metaPatch = this.applyThreadReadMeta(st, res.thread);
+        const readTurns = Array.isArray(res.thread.turns) ? res.thread.turns : undefined;
+        const hasExpectedHistory =
+          typeof res.thread.preview === "string" && res.thread.preview.trim().length > 0;
+        if (readTurns && (readTurns.length > 0 || !hasExpectedHistory)) {
+          turns = readTurns;
+        }
+      }
+    } catch (err) {
+      if (isRolloutMissingError(err) && this.engine.getTurns(st.id).length === 0) {
+        return;
+      }
+      if (isMethodUnsupportedError(err)) {
+        readUnsupported = true;
+      } else {
+        throw err;
+      }
+    }
+
+    if (turns === undefined) {
+      try {
+        resumed = await this.ensureResumed(st, { excludeTurns: false });
+      } catch (err) {
+        if (isThreadLockedError(err)) {
+          st.lockedByOtherWriter = true;
+          st.resumed = false;
+          turns = [];
+        } else if (isRolloutMissingError(err) && this.engine.getTurns(st.id).length === 0) {
+          return;
+        } else if (readUnsupported) {
+          throw err;
+        } else {
+          turns = [];
+        }
+      }
+      if (resumed && Array.isArray(resumed.thread?.turns)) {
+        turns = resumed.thread.turns;
+        metaPatch = this.applyThreadReadMeta(st, resumed.thread);
+      }
+    }
+
+    if (st.turn) return;
+    this.replayTurns(st, turns ?? []);
+    const cur = this.engine.getSession(st.id);
+    const headerChanged =
+      Boolean(resumed) ||
+      st.lockedByOtherWriter ||
+      st.model !== prevModel ||
+      st.effort !== prevEffort ||
+      (metaPatch.cwd !== undefined && metaPatch.cwd !== cur.cwd) ||
+      (metaPatch.title !== undefined && metaPatch.title !== cur.title) ||
+      (metaPatch.updated_at !== undefined && metaPatch.updated_at !== cur.updated_at);
+    if (headerChanged) {
+      this.syncHeader(st, metaPatch);
+    }
+  }
+
+  protected policyFor(mode: string, cwd: string): { approvalPolicy: string; sandbox: string; sandboxPolicy: Record<string, unknown>; reviewer?: string } {
+    const writable = { type: "workspaceWrite", writableRoots: [cwd], networkAccess: false, excludeTmpdirEnvVar: false, excludeSlashTmp: false };
+    if (mode === "auto") return { approvalPolicy: "on-request", sandbox: "workspace-write", sandboxPolicy: writable, reviewer: "auto_review" };
+    if (mode === "bypass") return { approvalPolicy: "never", sandbox: "danger-full-access", sandboxPolicy: { type: "dangerFullAccess" } };
+    return { approvalPolicy: "on-request", sandbox: "workspace-write", sandboxPolicy: writable };
+  }
+
+  protected toInput(parts: Parameters<AapHandler["send"]>[0]["parts"], command?: Parameters<AapHandler["send"]>[0]["command"]): unknown[] {
+    const input: unknown[] = [];
+    if (command) input.push({ type: "text", text: formatSlashCommandLine(command), text_elements: [] });
+    const imageExts = new Set([".png", ".jpg", ".jpeg", ".gif", ".webp"]);
+    // Place user text/snippets/file_refs before attachments so Codex's thread.preview starts with the user's message
+    // and never glues a leading `@<attachment-path>` onto user text without whitespace.
+    const ordered = [
+      ...parts.filter((p) => p.type !== "attachment"),
+      ...parts.filter((p) => p.type === "attachment"),
+    ];
+    for (const p of ordered) {
+      if (p.type === "text") {
+        if (p.text) input.push({ type: "text", text: p.text, text_elements: [] });
+      } else if (p.type === "snippet") {
+        const header = p.source_path ? `${p.source_path}\n` : "";
+        input.push({
+          type: "text",
+          text: `${header}\`\`\`${p.language ?? ""}\n${p.text}\n\`\`\``,
+          text_elements: [],
+        });
+      } else if (p.type === "file_ref") {
+        const range = p.start_line ? `#L${p.start_line}${p.end_line ? `-${p.end_line}` : ""}` : "";
+        input.push({ type: "text", text: `@${p.path}${range}`, text_elements: [] });
+      } else if (p.type === "attachment") {
+        const isImage =
+          (typeof p.media_type === "string" && p.media_type.startsWith("image/")) ||
+          imageExts.has(extname(p.path).toLowerCase());
+        if (isImage) {
+          input.push({ type: "localImage", path: p.path });
+        } else {
+          input.push({ type: "text", text: `@${p.path}`, text_elements: [] });
+        }
+      }
+    }
+    return input;
+  }
+
+  async send(params: Parameters<AapHandler["send"]>[0], _ctx: CallOptions): Promise<SendResult> {
+    const st = await this.resolveState(params.session_id);
+    if (params.slot_id) throw new AapError("unsupported_capability", "Subagent input is not supported yet");
+    await this.ensureHydrated(st);
+    if (st.lockedByOtherWriter) throw lockedByOtherWriterError();
+    return this.engine.deduplicateSend(st.id, params.client_msg_id, async () => {
+      const delivery = params.delivery ?? "auto";
+      if (delivery === "queue") return this.enqueue(st, params);
+      if (st.turn) return this.steer(st, params);
+      if (st.compacting) throw new AapError("busy", "Compaction is starting; wait or queue your message");
+      if (delivery === "steer") throw new AapError("invalid_argument", "Cannot steer: no active turn");
+      return this.startTurn(st, params);
+    });
+  }
+
+  protected enqueue(st: SessionState, input: Pick<Parameters<AapHandler["send"]>[0], "client_msg_id" | "parts" | "command">): SendResult {
+    const id = `q_${randomUUID()}`;
+    this.engine.setQueued(st.id, [
+      ...this.engine.getQueued(st.id),
+      { id, client_msg_id: input.client_msg_id, parts: input.parts, ...(input.command ? { command: input.command } : {}), created_at: new Date().toISOString() },
+    ]);
+    if (!st.turn) void this.drainQueue(st);
+    return { outcome: "queued", queue_id: id };
+  }
+
+  protected async drainQueue(st: SessionState): Promise<void> {
+    if (st.turn) return;
+    const queued = this.engine.getQueued(st.id);
+    const next = queued[0];
+    if (!next) return;
+    this.engine.setQueued(st.id, queued.slice(1));
+    try {
+      await this.startTurn(st, { client_msg_id: next.client_msg_id ?? next.id, parts: next.parts, ...(next.command ? { command: next.command } : {}) });
+    } catch (err) {
+      this.engine.setQueued(st.id, [next, ...this.engine.getQueued(st.id)]);
+      this.options.onStderr?.(`queued message not delivered: ${AapError.fromUnknown(err).message}`);
+    }
+  }
+
+  protected async startTurn(st: SessionState, input: Pick<Parameters<AapHandler["send"]>[0], "client_msg_id" | "parts" | "command">): Promise<SendResult> {
+    const items = this.toInput(input.parts, input.command);
+    if (items.length === 0) throw new AapError("invalid_argument", "Nothing to send");
+    const policy = this.policyFor(st.mode, st.cwd);
+    if (!st.exists) {
+      const started = await this.rpc.request<{ thread: { id: string } }>("thread/start", {
+        cwd: st.cwd,
+        ...(st.model ? { model: st.model } : {}),
+        approvalPolicy: policy.approvalPolicy,
+        sandbox: policy.sandbox,
+      });
+      st.threadId = String(started.thread.id);
+      st.exists = true;
+      st.resumed = true;
+    }
+    if (st.startingTurn) throw new AapError("busy", "A turn is starting", { retryable: true });
+    const early: NonNullable<SessionState["startingTurn"]> = [];
+    st.startingTurn = early;
+    try {
+      return await this.submitTurn(st, input, items);
+    } finally {
+      st.startingTurn = undefined;
+      for (const event of early) this.onNotification(event.method, event.params);
+    }
+  }
+
+  private async submitTurn(
+    st: SessionState,
+    input: Pick<Parameters<AapHandler["send"]>[0], "client_msg_id" | "parts" | "command">,
+    items: unknown[],
+  ): Promise<SendResult> {
+    const res = await this.withResumedThread(st, () => {
+      const activePolicy = this.policyFor(st.mode, st.cwd);
+      return this.rpc.request<{ turn: { id: string } }>("turn/start", {
+        threadId: st.threadId,
+        input: items,
+        clientUserMessageId: input.client_msg_id,
+        cwd: st.cwd,
+        ...(st.model ? { model: st.model } : {}),
+        ...(st.effort ? { effort: st.effort } : {}),
+        approvalPolicy: activePolicy.approvalPolicy,
+        sandboxPolicy: activePolicy.sandboxPolicy,
+        ...(activePolicy.reviewer ? { approvalsReviewer: activePolicy.reviewer } : {}),
+      });
+    });
+    const turnId = String(res.turn.id);
+    st.turn = { id: turnId, interrupted: false };
+    this.engine.upsertTurn(st.id, {
+      id: turnId,
+      seq: this.engine.allocateTurnSeq(st.id),
+      status: "running",
+      started_at: new Date().toISOString(),
+      checkpoint: { files_restorable: false },
+      items: [],
+    });
+    const itemId = `u_${turnId}`;
+    const parts = displayParts(input.parts);
+    this.engine.upsertItem(st.id, turnId, {
+      id: itemId,
+      seq: this.engine.allocateItemSeq(st.id, turnId),
+      type: "user",
+      client_msg_id: input.client_msg_id,
+      ...(input.command ? { command: input.command } : {}),
+      parts,
+    });
+    const text = parts.map((p) => (p.type === "text" ? p.text : "")).join(" ");
+    const firstAttachment = parts.find((p) => p.type === "attachment");
+    const attachmentLabel =
+      firstAttachment?.type === "attachment"
+        ? (firstAttachment.name?.trim() || attachmentBaseName(firstAttachment.path))
+        : "";
+    const previewSeed = text.trim() || attachmentLabel;
+    const title = this.engine.getSession(st.id).title === "New conversation" && previewSeed ? this.clipText(previewSeed, 60) : undefined;
+    this.syncHeader(st, title ? { title } : {});
+    return { outcome: "started", turn_id: turnId, item_id: itemId };
+  }
+
+  protected async steer(st: SessionState, input: Pick<Parameters<AapHandler["send"]>[0], "client_msg_id" | "parts" | "command">): Promise<SendResult> {
+    const turn = st.turn;
+    if (!turn) throw new AapError("invalid_argument", "Cannot steer: no active turn");
+    const items = this.toInput(input.parts, input.command);
+    if (items.length === 0) throw new AapError("invalid_argument", "Nothing to send");
+    try {
+      await this.rpc.request("turn/steer", { threadId: st.threadId, input: items, clientUserMessageId: input.client_msg_id, expectedTurnId: turn.id });
+    } catch (err) {
+      throw new AapError("invalid_argument", `Cannot steer: ${err instanceof Error ? err.message : String(err)}`);
+    }
+    const itemId = `u_${randomUUID()}`;
+    this.engine.upsertItem(st.id, turn.id, {
+      id: itemId,
+      seq: this.engine.allocateItemSeq(st.id, turn.id),
+      type: "user",
+      client_msg_id: input.client_msg_id,
+      ...(input.command ? { command: input.command } : {}),
+      parts: displayParts(input.parts),
+    });
+    return { outcome: "steered", turn_id: turn.id, item_id: itemId };
+  }
+
+  async cancelQueued(params: { session_id: ID; queue_id: ID }, _ctx: CallOptions): Promise<{ ok: true }> {
+    const st = await this.resolveState(params.session_id);
+    const queued = this.engine.getQueued(st.id);
+    const next = queued.filter((q) => q.id !== params.queue_id);
+    if (next.length === queued.length) throw new AapError("not_found", `Queued message not found: ${params.queue_id}`);
+    this.engine.setQueued(st.id, next);
+    return { ok: true };
+  }
+
+  async promoteQueued(params: { session_id: ID; queue_id: ID; mode: "steer" | "interrupt_and_send" }, _ctx: CallOptions): Promise<SendResult> {
+    const st = await this.resolveState(params.session_id);
+    const queued = this.engine.getQueued(st.id);
+    const message = queued.find((q) => q.id === params.queue_id);
+    if (!message) throw new AapError("not_found", `Queued message not found: ${params.queue_id}`);
+    this.engine.setQueued(st.id, queued.filter((q) => q.id !== params.queue_id));
+    const input = { client_msg_id: message.client_msg_id ?? message.id, parts: message.parts, ...(message.command ? { command: message.command } : {}) };
+    if (st.turn && params.mode === "steer") return this.steer(st, input);
+    if (st.turn) await this.interruptAndWait(st);
+    return this.startTurn(st, input);
+  }
+
+  async interrupt(params: { session_id: ID; slot_id?: ID }, _ctx: CallOptions): Promise<{ ok: true }> {
+    const st = await this.resolveState(params.session_id);
+    if (params.slot_id) throw new AapError("unsupported_capability", "Subagent interrupt is not supported yet");
+    await this.interruptAndWait(st);
+    return { ok: true };
+  }
+
+  protected async interruptAndWait(st: SessionState): Promise<void> {
+    const turn = st.turn;
+    if (!turn) return;
+    turn.interrupted = true;
+    try {
+      await this.rpc.request("turn/interrupt", { threadId: st.threadId, turnId: turn.id });
+    } catch {
+      // The turn ended on its own; the notification path finishes it.
+    }
+    const started = Date.now();
+    while (st.turn === turn) {
+      if (Date.now() - started > 5000) {
+        this.finishTurn(st, "interrupted");
+        break;
+      }
+      await new Promise<void>((resolve) => setTimeout(resolve, 50));
+    }
+  }
+
+  protected finishTurn(st: SessionState, status: "completed" | "interrupted" | "error", error?: { code: string; message: string; retryable: boolean }): void {
+    const active = st.turn;
+    if (!active) return;
+    this.flush();
+    for (const [id, acc] of this.texts) if (acc.sessionId === st.id) this.texts.delete(id);
+    for (const [id, acc] of this.toolOutputs) if (acc.sessionId === st.id) this.toolOutputs.delete(id);
+    st.turn = null;
+    st.compacting = false;
+    const tokensBefore = st.pendingCompactTokensBefore;
+    st.pendingCompactTokensBefore = undefined;
+    this.cancelPending(st.id, "turn");
+    const turn = this.engine.getTurn(st.id, active.id);
+    if (turn) {
+      const tokensAfter = status === "completed" ? this.engine.getSession(st.id).usage?.context_used_tokens : undefined;
+      const items = turn.items.map((it) => {
+        if (it.type === "tool" && (it.status === "pending" || it.status === "in_progress")) {
+          return { ...it, status: status === "completed" ? ("completed" as const) : ("failed" as const) };
+        }
+        if (it.type === "notice" && it.kind === "compaction") {
+          // Only settle unfinished notices. A later error in this turn cannot undo a successful compaction.
+          const ext = { ...it.ext };
+          if (ext["aap/status"] === "running") {
+            ext["aap/status"] = status === "error" ? "failed" : status === "interrupted" ? "cancelled" : "completed";
+          }
+          if (tokensBefore != null && tokensAfter != null && !ext["aa/compaction"]) {
+            ext["aa/compaction"] = { tokens_before: tokensBefore, tokens_after: tokensAfter };
+          }
+          return { ...it, title: ext["aap/status"] === "completed" ? "Context compacted" : "Context compaction stopped", ext };
+        }
+        return it;
+      });
+      this.engine.upsertTurn(st.id, { ...turn, items, status, ended_at: new Date().toISOString(), ...(status === "error" && error ? { error } : {}) });
+    }
+    this.syncHeader(st, { status: "idle" });
+    if (st.autoTitle === "pending") {
+      st.autoTitle = undefined;
+      if (status === "completed" && turn?.items.some((item) => item.type === "user")) {
+        void this.generateTitle(st, active.id);
+      }
+    }
+    void this.drainQueue(st);
+  }
+
+  /** A sample reuses the current model and context without sending a message or creating a second turn. */
+  private async generateTitle(st: SessionState, turnId: ID): Promise<void> {
+    st.autoTitle = "sampling";
+    const eligible = () => st.autoTitle === "sampling" && this.states.get(st.id) === st &&
+      !this.closed && st.resumed && !st.lockedByOtherWriter && this.options.shouldAutoTitle?.(st.id);
+    try {
+      if (!eligible()) return;
+      const sample = await this.rpc.request<{ sourceTurnId: string; text: string | null }>("thread/sample", {
+        threadId: st.threadId,
+        expectedTurnId: turnId,
+        disableMcp: true,
+        prompt: "Write a concise conversation title describing the user's main task in the language of their request. " +
+          "Return only the title, one line under 60 characters, without quotes or Markdown. Never call tools, output file or workspace paths, or include secrets.",
+      });
+      if (!eligible() || sample.sourceTurnId !== turnId || typeof sample.text !== "string") return;
+      const title = sample.text.trim();
+      if (!title || /[\p{Cc}\u2028\u2029]/u.test(title) || Array.from(title).length > 80 || isRawPathTitle(title, st.cwd)) return;
+
+      // Another client can rename the thread without a notification. Never resume a closed thread for a title.
+      const { thread } = await this.rpc.request<{ thread: { name?: string | null } }>("thread/read", {
+        threadId: st.threadId, includeTurns: false,
+      });
+      if (thread.name || !eligible()) return;
+      await this.rpc.request("thread/name/set", { threadId: st.threadId, name: title });
+      if (eligible()) this.engine.updateSession(st.id, (cur) => ({ ...cur, title }));
+    } catch {
+      // Older app-servers lack thread/sample. Keep the first-message preview on any failure.
+    } finally {
+      st.autoTitle = undefined;
+    }
+  }
+
+  /** Re-derives capabilities and selections from the adapter's state and publishes the session header. */
+  protected syncHeader(st: SessionState, patch: Partial<Session> = {}): Session {
+    const busy = Boolean(st.turn || st.compacting);
+    return this.engine.updateSession(st.id, (cur) => ({
+      ...cur,
+      ...patch,
+      status: busy ? "running" : cur.status === "error" ? "error" : "idle",
+      capabilities: buildCodexCapabilities({ running: busy, locked: st.lockedByOtherWriter }),
+      selections: this.selectionsFor(st),
+      commands: buildCodexCommands({ running: busy, exists: st.exists, locked: st.lockedByOtherWriter }),
+      actions: this.sessionActions(st),
+    }));
+  }
+
+  async setSelections(
+    params: { session_id: ID; values: Record<string, SelectionValue> },
+    _ctx: CallOptions,
+  ): Promise<{ selections: Selection[] }> {
+    const st = await this.resolveState(params.session_id);
+    if (st.lockedByOtherWriter) throw lockedByOtherWriterError();
+    const catalog = await this.loadCatalog();
+    for (const [id, value] of Object.entries(params.values)) {
+      if (typeof value !== "string") throw new AapError("invalid_argument", `Selection ${id} takes a single value`);
+      if (id === "model") {
+        if (!catalog.models.some((m) => m.id === value)) throw new AapError("invalid_argument", `Unknown model: ${value}`);
+        st.model = value;
+        // Effort levels belong to the model: fall back to one the new model has.
+        const next = buildCodexPreSessionSelections(catalog, { model: value, ...(st.effort ? { effort: st.effort } : {}) });
+        const effort = next.find((s) => s.id === "effort")?.value;
+        st.effort = typeof effort === "string" ? effort : undefined;
+      } else if (id === "effort") {
+        const allowed = this.selectionsFor(st).find((s) => s.id === "effort")?.options ?? [];
+        if (!allowed.some((o) => o.value === value)) throw new AapError("invalid_argument", `Unknown effort level: ${value}`);
+        st.effort = value;
+      } else if (id === "mode") {
+        if (!CODEX_MODES.some((m) => m.value === value)) throw new AapError("invalid_argument", `Unknown permission mode: ${value}`);
+        st.mode = value;
+        st.modeOverridden = true;
+      } else {
+        throw new AapError("invalid_argument", `Unknown selection: ${id}`);
+      }
+    }
+    return { selections: this.syncHeader(st).selections };
+  }
+
+  async runCommand(
+    params: { session_id: ID; command_id: string; args?: string },
+    _ctx: CallOptions,
+  ): Promise<{ notice?: string }> {
+    const st = await this.resolveState(params.session_id);
+    await this.ensureHydrated(st);
+    if (st.lockedByOtherWriter) throw lockedByOtherWriterError();
+    const cmdId = params.command_id.replace(/^\/+/u, "").toLowerCase();
+    if (cmdId !== "compact") {
+      throw new AapError("invalid_argument", `Unknown Codex command: ${params.command_id}`);
+    }
+    if (params.args?.trim()) {
+      throw new AapError("invalid_argument", "Codex /compact does not accept arguments");
+    }
+    if (st.turn || st.compacting) {
+      throw new AapError("busy", "A turn is running; wait for it to finish before compacting");
+    }
+    if (!st.exists || !st.threadId) {
+      throw new AapError("invalid_argument", "Nothing to compact: the conversation has not started yet");
+    }
+    st.compacting = true;
+    st.pendingCompactTokensBefore = this.engine.getSession(st.id).usage?.context_used_tokens;
+    this.syncHeader(st);
+    try {
+      await this.withResumedThread(st, () =>
+        this.rpc.request("thread/compact/start", { threadId: st.threadId }),
+      );
+    } catch (err) {
+      st.compacting = false;
+      st.pendingCompactTokensBefore = undefined;
+      this.syncHeader(st);
+      throw AapError.fromUnknown(err);
+    }
+    return {};
+  }
+
+}
