@@ -16,6 +16,6 @@
 在仓库根目录先构建，再启动示例（脚本默认设置 `MESHCALL_STRICT=1`）：
 
 ```bash
-yarn build
-yarn --cwd examples/meshcall start
+npm run build
+npm --prefix examples/meshcall run start
 ```

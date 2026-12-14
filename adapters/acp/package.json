@@ -24,7 +24,7 @@
   "scripts": {
     "build": "node -e \"require('fs').rmSync('dist', { recursive: true, force: true })\" && tsc -p tsconfig.json",
     "check": "tsc -p tsconfig.json --noEmit",
-    "test": "yarn build && node --test dist/tests/*.test.js"
+    "test": "npm run build && node --test dist/tests/*.test.js"
   },
   "dependencies": {
     "@afield/aap": "0.1.0"

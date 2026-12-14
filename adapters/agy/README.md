@@ -41,8 +41,8 @@ aap-adapter-agy [--cwd <dir>] [--agy-bin <path>] [--gemini-dir <dir>] \
 ## 构建与测试
 
 ```bash
-yarn --cwd adapters/agy build
-yarn --cwd adapters/agy test
+npm --prefix adapters/agy run build
+npm --prefix adapters/agy run test
 ```
 
 测试通过 `spawner` 注入一个脚本化的 ACP peer，使用临时 `--gemini-dir`，不触碰真实的 `~/.gemini` 或正在运行的 Antigravity。

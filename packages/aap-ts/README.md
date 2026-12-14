@@ -26,9 +26,9 @@ Afield Agent Protocol（AAP）v0.1 的 TypeScript SDK。协议的 JSON Schema（
 ## 构建与检查
 
 ```bash
-yarn --cwd packages/aap-ts build
-yarn --cwd packages/aap-ts check
-yarn --cwd packages/aap-ts test
+npm --prefix packages/aap-ts run build
+npm --prefix packages/aap-ts run check
+npm --prefix packages/aap-ts run test
 ```
 
-检查 `schema.json` 是否与源码一致，在仓库根目录运行 `yarn verify`。
+检查 `schema.json` 是否与源码一致，在仓库根目录运行 `npm run verify`。

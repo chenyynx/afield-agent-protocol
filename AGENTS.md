@@ -13,11 +13,11 @@
 | 目录 | 内容 | 技术栈 |
 | --- | --- | --- |
 | `spec/v0.1/` | 逻辑协议规范、状态机不变量、传输绑定规范及自动导出的 `schema.json` | Markdown / JSON Schema |
-| `packages/aap-ts/` | `@afield/aap`：Zod v4 Schema 真源、纯函数归约器、`AapSessionEngine`、四类传输绑定，以及适配器共用工具子路径 `@afield/aap/adapters` | TypeScript、Node.js 20+、Yarn |
-| `adapters/acp/` | `@afield/aap-adapter-acp`：ACP v2 / v1 自动协商双驱动适配器 | TypeScript、Yarn |
+| `packages/aap-ts/` | `@afield/aap`：Zod v4 Schema 真源、纯函数归约器、`AapSessionEngine`、四类传输绑定，以及适配器共用工具子路径 `@afield/aap/adapters` | TypeScript、Node.js 20+、npm |
+| `adapters/acp/` | `@afield/aap-adapter-acp`：ACP v2 / v1 自动协商双驱动适配器 | TypeScript、npm |
 | `adapters/claude/` | `@afield/aap-adapter-claude`：经 Claude Agent SDK 驱动 Claude Code 的原生适配器 | TypeScript、Claude Agent SDK |
-| `adapters/codex/` | `@afield/aap-adapter-codex`：经 `codex app-server` JSON-RPC 驱动 Codex 的原生适配器 | TypeScript、Yarn |
-| `adapters/agy/` | `@afield/aap-adapter-agy`：经 `agy acp` 驱动并读取本地数据目录的 Antigravity 适配器 | TypeScript、Yarn |
+| `adapters/codex/` | `@afield/aap-adapter-codex`：经 `codex app-server` JSON-RPC 驱动 Codex 的原生适配器 | TypeScript、npm |
+| `adapters/agy/` | `@afield/aap-adapter-agy`：经 `agy acp` 驱动并读取本地数据目录的 Antigravity 适配器 | TypeScript、npm |
 | `examples/meshcall/` | 基于 MeshCall `LocalRouter` 承载 AAP 会话服务的可运行示例 | TypeScript、MeshCall |
 | `conformance/` | 跨 `stdio`、`WebSocket`、`HTTP+SSE`、`MeshCall + Noise_IK E2EE` 的一致性测试 | TypeScript、`node:test` |
 | `docs/` | 架构设计与核心机制、SDK 接入实战指南 | Markdown |
@@ -39,14 +39,14 @@
 
 - **规范与 Schema 同步**：修改协议数据结构、方法或错误码时，按顺序更新：
   1. [`spec/v0.1/`](spec/v0.1/protocol.md) 规范文档；
-  2. [`packages/aap-ts/src/schema.ts`](packages/aap-ts/src/schema.ts)，并执行 `yarn schema:export` 更新 [`spec/v0.1/schema.json`](spec/v0.1/schema.json)；
+  2. [`packages/aap-ts/src/schema.ts`](packages/aap-ts/src/schema.ts)，并执行 `npm run schema:export` 更新 [`spec/v0.1/schema.json`](spec/v0.1/schema.json)；
   3. 受影响的传输绑定、适配器，并同步更新中英文说明文档（[README.md](README.md) 与 [README.en.md](README.en.md)）。
 - **文档写作准则**：面向外部阅读者聚焦阐述**协议提供什么能力、为什么设计该机制以及实现怎样的效果**；如需作取舍对比，仅与业界已知的标准或常见模式（如 ACP、LSP 双向 JSON-RPC、SSE Token Delta 流）对照，避免使用内部口语或无上下文的否定式黑话。
 - **MeshCall 契约质量**：修改 `packages/aap-ts/src/meshcall.ts` 或示例时保持 `MESHCALL_STRICT=1` 零契约告警。
 - **提交前必跑检查**：
   ```bash
-  yarn verify
-  yarn test
-  yarn --cwd examples/meshcall start
+  npm run verify
+  npm test
+  npm --prefix examples/meshcall run start
   ```
-- **仓库卫生**：依赖锁文件（`yarn.lock`）提交进 git；不提交 `dist/` 构建产物、`.env` 凭据或未脱敏路径。新增 Python 包时统一使用 `uv`、`pydantic`、`httpx` 与 `loguru`。
+- **仓库卫生**：依赖锁文件（`package-lock.json`）提交进 git；不提交 `dist/` 构建产物、`.env` 凭据或未脱敏路径。新增 Python 包时统一使用 `uv`、`pydantic`、`httpx` 与 `loguru`。

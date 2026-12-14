@@ -9,7 +9,7 @@ import { connectMeshCall, createAapMeshServices } from "@afield/aap/meshcall";
 
 /**
  * Recommended MeshCall transport showcase for Afield Agent Protocol (AAP).
- * Run with: `yarn --cwd examples/meshcall start`
+ * Run with: `npm --prefix examples/meshcall run start`
  */
 async function main() {
   const router = await LocalRouter.start({ port: 0 });

@@ -14,4 +14,4 @@
 | 运行 MeshCall 示例或一致性测试 | [`examples/meshcall/README.md`](../examples/meshcall/README.md) · [`conformance/README.md`](../conformance/README.md) |
 | 仓库目录约定与编码 Agent 工作指南 | [`AGENTS.md`](../AGENTS.md) |
 
-当前协议版本为 `0.1`。JSON Schema 由 [`packages/aap-ts/src/schema.ts`](../packages/aap-ts/src/schema.ts) 生成，`yarn verify` 会检查两者是否一致。
+当前协议版本为 `0.1`。JSON Schema 由 [`packages/aap-ts/src/schema.ts`](../packages/aap-ts/src/schema.ts) 生成，`npm run verify` 会检查两者是否一致。

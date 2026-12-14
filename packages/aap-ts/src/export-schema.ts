@@ -80,7 +80,7 @@ if (isMain) {
   if (process.argv.includes("--check")) {
     const existing = fs.existsSync(targetPath) ? fs.readFileSync(targetPath, "utf8") : "";
     if (existing !== serialized) {
-      console.error(`Schema drift detected in ${targetPath}. Run 'yarn schema:export' to update.`);
+      console.error(`Schema drift detected in ${targetPath}. Run 'npm run schema:export' to update.`);
       process.exit(1);
     }
   } else {

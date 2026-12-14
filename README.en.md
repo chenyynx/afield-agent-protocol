@@ -19,15 +19,15 @@ The use case it targets: one agent session accessed from several clients — for
 
 ## Installation
 
-The repository is a Yarn workspace and requires Node.js 20+:
+The repository is a npm workspace and requires Node.js 20+:
 
 ```bash
 git clone https://github.com/chenyynx/afield-agent-protocol.git
 cd afield-agent-protocol
 
-yarn install
-yarn verify
-yarn test
+npm install
+npm run verify
+npm test
 ```
 
 Packages:
@@ -112,7 +112,7 @@ const { agents } = await client.getAgents();
 A complete example is included:
 
 ```bash
-yarn --cwd examples/meshcall start
+npm --prefix examples/meshcall run start
 ```
 
 ### 3. Connect an ACP agent
@@ -153,16 +153,16 @@ All commands run headless:
 
 ```bash
 # Build all packages and check that spec/v0.1/schema.json matches the source schema
-yarn verify
+npm run verify
 
 # Regenerate spec/v0.1/schema.json after editing packages/aap-ts/src/schema.ts
-yarn schema:export
+npm run schema:export
 
 # Run SDK unit tests, adapter tests, and transport conformance tests
-yarn test
+npm test
 
 # Run the MeshCall example with MESHCALL_STRICT=1
-yarn --cwd examples/meshcall start
+npm --prefix examples/meshcall run start
 ```
 
 ---

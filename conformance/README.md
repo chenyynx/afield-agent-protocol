@@ -23,5 +23,5 @@
 ## 运行
 
 ```bash
-yarn --cwd conformance test
+npm --prefix conformance run test
 ```

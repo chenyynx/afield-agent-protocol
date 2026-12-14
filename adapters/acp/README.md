@@ -30,6 +30,6 @@ console.log(`AAP endpoint: ${server.url} (ACP v${adapter.negotiatedProtocolVersi
 ## 构建与测试
 
 ```bash
-yarn --cwd adapters/acp build
-yarn --cwd adapters/acp test
+npm --prefix adapters/acp run build
+npm --prefix adapters/acp run test
 ```

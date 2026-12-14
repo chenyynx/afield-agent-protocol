@@ -19,15 +19,15 @@
 
 ## 安装
 
-仓库是一个 Yarn workspace，需要 Node.js 20+：
+仓库是一个 npm workspace，需要 Node.js 20+：
 
 ```bash
 git clone https://github.com/chenyynx/afield-agent-protocol.git
 cd afield-agent-protocol
 
-yarn install
-yarn verify
-yarn test
+npm install
+npm run verify
+npm test
 ```
 
 包含的包：
@@ -112,7 +112,7 @@ const { agents } = await client.getAgents();
 完整示例可以直接运行：
 
 ```bash
-yarn --cwd examples/meshcall start
+npm --prefix examples/meshcall run start
 ```
 
 ### 3. 接入 ACP Agent
@@ -153,16 +153,16 @@ await serveWebSocket(adapter, { port: 8788 });
 
 ```bash
 # 构建所有包，并检查 spec/v0.1/schema.json 是否与源码中的 Schema 一致
-yarn verify
+npm run verify
 
 # 修改 packages/aap-ts/src/schema.ts 后重新生成 spec/v0.1/schema.json
-yarn schema:export
+npm run schema:export
 
 # 运行 SDK 单测、各适配器测试和传输一致性测试
-yarn test
+npm test
 
 # 以 MESHCALL_STRICT=1 运行 MeshCall 示例
-yarn --cwd examples/meshcall start
+npm --prefix examples/meshcall run start
 ```
 
 ---
@@ -172,7 +172,7 @@ yarn --cwd examples/meshcall start
 - **文件以路径引用**：`file_ref` 和 `attachment` 传递的是 Agent 所在机器上的文件路径 `path` 及元数据，而不是文件内容，这样快照和事件帧的体积不会因附件变大。需要字节内容的一方（Agent 或同机的适配器）按路径自行读取。
 - **退订不会中断任务**：取消订阅或断开连接只会释放这个观察者；要停止 Agent 的执行，需要显式调用 `sessions.interrupt`。切换页面、设备休眠或网络切换都不会打断正在运行的任务。
 - **历史由底层 Agent 保存**：适配器只在内存中维护活跃会话的状态和短期的发送去重记录，持久化的会话历史由底层 Agent 自己管理。这避免了两份存储不一致，也便于和本机 CLI 中的同一会话衔接。
-- **仓库卫生**：依赖锁文件（`yarn.lock`）提交进仓库，本地凭据（`.env`）不入库。提交代码或测试录制数据前，请确认其中没有密钥或本机路径。
+- **仓库卫生**：依赖锁文件（`package-lock.json`）提交进仓库，本地凭据（`.env`）不入库。提交代码或测试录制数据前，请确认其中没有密钥或本机路径。
 
 ---
 
