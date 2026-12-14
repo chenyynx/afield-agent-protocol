@@ -20,7 +20,7 @@ import {
   type ToolItem,
   type ToolKind,
   type ToolStatus,
-} from "@anywhere-labs/aap";
+} from "@afield/aap";
 import {
   classifyAcpLikeDomainError,
   formatSlashCommandLine,
@@ -28,7 +28,7 @@ import {
   mapElicitationFields,
   normalizeCommandName,
   parseUnifiedGitPatchToDiffs,
-} from "@anywhere-labs/aap/adapters";
+} from "@afield/aap/adapters";
 
 import type {
   AcpAuthMethod,

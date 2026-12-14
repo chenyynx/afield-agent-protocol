@@ -4,7 +4,7 @@ import os from "node:os";
 import * as path from "node:path";
 import { afterEach, describe, it } from "node:test";
 
-import type { CallOptions } from "@anywhere-labs/aap";
+import type { CallOptions } from "@afield/aap";
 
 import { ClaudeAgentAdapter } from "../src/adapter.js";
 import { partsToClaudeContent } from "../src/mapper.js";

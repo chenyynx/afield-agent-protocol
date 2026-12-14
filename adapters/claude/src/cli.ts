@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { serveStdio } from "@anywhere-labs/aap";
+import { serveStdio } from "@afield/aap";
 
 import { ClaudeAgentAdapter, type ClaudeAdapterOptions } from "./adapter.js";
 

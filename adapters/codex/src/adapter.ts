@@ -37,13 +37,13 @@ import {
   type TimelineSlice,
   type Turn,
   type WatchEvent,
-} from "@anywhere-labs/aap";
+} from "@afield/aap";
 import {
   formatSlashCommandLine,
   mapElicitationFields,
   mapElicitationInputToContent,
   type ElicitationRequestedSchema,
-} from "@anywhere-labs/aap/adapters";
+} from "@afield/aap/adapters";
 
 import { AsyncQuestions, displayParts, isAsyncQuestion, questionForm } from "./async-questions.js";
 import {
@@ -56,7 +56,7 @@ import {
 } from "./mapper.js";
 import { CodexRpc, REQUEST_RESOLVED, type CodexRpcLike, type RpcId, type ServerRequestHandler } from "./rpc.js";
 
-const AA_ATTACHMENT_PREVIEW_RE =
+const AFIELD_ATTACHMENT_PREVIEW_RE =
   /@(?:\/|~\/|[A-Za-z]:[/\\])[^\r\n@]*?[/\\]attachments[/\\](?:[^/\\\s@]+[/\\])?[0-9a-z]{4,14}-[0-9a-f]{12}-((?:[^\s@]+?\.[A-Za-z0-9]{1,10})(?=\s|@|$|[^\x00-\x7F])|[^\s@]+)/gu;
 
 function escapeRegExp(value: string): string {
@@ -70,7 +70,7 @@ function attachmentBaseName(filePath: string): string {
 
 function sanitizePreviewTitle(preview: string, cwd?: string): string {
   const attachmentNames: string[] = [];
-  let cleaned = preview.replace(AA_ATTACHMENT_PREVIEW_RE, (_match, origName: string) => {
+  let cleaned = preview.replace(AFIELD_ATTACHMENT_PREVIEW_RE, (_match, origName: string) => {
     const trimmed = origName.trim();
     if (trimmed) attachmentNames.push(trimmed);
     return " ";
@@ -90,7 +90,7 @@ function sanitizePreviewTitle(preview: string, cwd?: string): string {
 function isRawPathTitle(title: string, cwd?: string): boolean {
   const trimmed = title.trim();
   if (!trimmed) return false;
-  if (/[/\\]\.agents-anywhere[/\\]attachments[/\\]/iu.test(trimmed)) return true;
+  if (/[/\\]\.afield[/\\]attachments[/\\]/iu.test(trimmed)) return true;
   const unprefixed = trimmed.replace(/^@/u, "").replace(/[/\\]+$/u, "");
   const normCwd = cwd?.trim().replace(/[/\\]+$/u, "");
   if (normCwd && (unprefixed === normCwd || unprefixed.startsWith(`${normCwd}/`) || unprefixed.startsWith(`${normCwd}\\`))) {
@@ -151,7 +151,7 @@ interface SessionState {
   turn: { id: ID; interrupted: boolean } | null;
   /** True from `thread/compact/start` until the compaction turn finishes (or fails/closes). */
   compacting: boolean;
-  /** Context token count captured just before manual compaction, for `aa/compaction` delta display. */
+  /** Context token count captured just before manual compaction, for `afield/compaction` delta display. */
   pendingCompactTokensBefore?: number;
 }
 
@@ -876,7 +876,7 @@ export class CodexAdapter implements AapHandler {
       ...notice,
       ext: {
         ...(notice.ext ?? {}),
-        "aa/compaction": { tokens_before: tokensBefore, tokens_after: tokensAfter },
+        "afield/compaction": { tokens_before: tokensBefore, tokens_after: tokensAfter },
       },
     });
   }
@@ -910,7 +910,7 @@ export class CodexAdapter implements AapHandler {
         ...existing?.ext,
         "aap/status": "completed",
         ...(tokensBefore != null && tokensAfter != null
-          ? { "aa/compaction": { tokens_before: tokensBefore, tokens_after: tokensAfter } }
+          ? { "afield/compaction": { tokens_before: tokensBefore, tokens_after: tokensAfter } }
           : {}),
       },
     });
@@ -1053,7 +1053,7 @@ export class CodexAdapter implements AapHandler {
         const tokensAfter = done && !this.replay ? this.engine.getSession(st.id).usage?.context_used_tokens : undefined;
         const ext =
           tokensBefore != null && tokensAfter != null
-            ? { ...(existing?.ext ?? {}), "aa/compaction": { tokens_before: tokensBefore, tokens_after: tokensAfter } }
+            ? { ...(existing?.ext ?? {}), "afield/compaction": { tokens_before: tokensBefore, tokens_after: tokensAfter } }
             : existing?.ext;
         upsert({
           id,
@@ -2515,8 +2515,8 @@ export class CodexAdapter implements AapHandler {
           if (ext["aap/status"] === "running") {
             ext["aap/status"] = status === "error" ? "failed" : status === "interrupted" ? "cancelled" : "completed";
           }
-          if (tokensBefore != null && tokensAfter != null && !ext["aa/compaction"]) {
-            ext["aa/compaction"] = { tokens_before: tokensBefore, tokens_after: tokensAfter };
+          if (tokensBefore != null && tokensAfter != null && !ext["afield/compaction"]) {
+            ext["afield/compaction"] = { tokens_before: tokensBefore, tokens_after: tokensAfter };
           }
           return { ...it, title: ext["aap/status"] === "completed" ? "Context compacted" : "Context compaction stopped", ext };
         }

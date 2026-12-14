@@ -1,11 +1,11 @@
-# `@anywhere-labs/aap`
+# `@afield/aap`
 
-Anywhere Agent Protocol（AAP）v0.1 的 TypeScript SDK。协议的 JSON Schema（[`spec/v0.1/schema.json`](../../spec/v0.1/schema.json)）也是从这里的源码生成的。
+Afield Agent Protocol（AAP）v0.1 的 TypeScript SDK。协议的 JSON Schema（[`spec/v0.1/schema.json`](../../spec/v0.1/schema.json)）也是从这里的源码生成的。
 
 ## 导出入口
 
-- **`@anywhere-labs/aap`**：协议数据结构与 Zod Schema、错误类型 `AapError`、客户端 `AapClient`、服务端接口 `AapHandler`、客户端归约函数、服务端状态引擎 `AapSessionEngine`，以及 `stdio`、`WebSocket`、`HTTP + SSE` 三种传输。
-- **`@anywhere-labs/aap/meshcall`**：基于 [MeshCall](https://github.com/t4wefan/meshcall) 的服务定义（`aap.v1.Agents`、`aap.v1.Sessions`）和客户端 `connectMeshCall`。需要安装可选依赖 `meshcall >= 0.5.0`。
+- **`@afield/aap`**：协议数据结构与 Zod Schema、错误类型 `AapError`、客户端 `AapClient`、服务端接口 `AapHandler`、客户端归约函数、服务端状态引擎 `AapSessionEngine`，以及 `stdio`、`WebSocket`、`HTTP + SSE` 三种传输。
+- **`@afield/aap/meshcall`**：基于 [MeshCall](https://github.com/t4wefan/meshcall) 的服务定义（`aap.v1.Agents`、`aap.v1.Sessions`）和客户端 `connectMeshCall`。需要安装可选依赖 `meshcall >= 0.5.0`。
 
 ## 源码结构
 

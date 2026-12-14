@@ -1,7 +1,7 @@
 {
-  "name": "@anywhere-labs/aap-adapter-acp",
+  "name": "@afield/aap-adapter-acp",
   "version": "0.1.0",
-  "description": "ACP v2 and v1 dual-driver adapter for Anywhere Agent Protocol (AAP)",
+  "description": "ACP v2 and v1 dual-driver adapter for Afield Agent Protocol (AAP)",
   "license": "MIT",
   "type": "module",
   "main": "dist/src/index.js",
@@ -27,6 +27,6 @@
     "test": "yarn build && node --test dist/tests/*.test.js"
   },
   "dependencies": {
-    "@anywhere-labs/aap": "0.1.0"
+    "@afield/aap": "0.1.0"
   }
 }

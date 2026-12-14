@@ -1,7 +1,7 @@
 import { execFile } from "node:child_process";
 
-import { AapError } from "@anywhere-labs/aap";
-import { resolveWindowsSpawnCommand } from "@anywhere-labs/aap/adapters";
+import { AapError } from "@afield/aap";
+import { resolveWindowsSpawnCommand } from "@afield/aap/adapters";
 
 import { sanitizeChildEnv } from "./jsonrpc.js";
 import type { AgyCustomAgentEntry, AgyModelEntry, AgyModelFamily, AgyUsageReport } from "./types.js";

@@ -36,11 +36,11 @@ import {
   type TimelineSlice,
   type Turn,
   type WatchEvent,
-} from "@anywhere-labs/aap";
+} from "@afield/aap";
 import {
   mapElicitationInputToContent,
   type ElicitationRequestedSchema,
-} from "@anywhere-labs/aap/adapters";
+} from "@afield/aap/adapters";
 
 import type {
   AcpElicitationParams,
@@ -448,8 +448,8 @@ export class AcpAgentAdapter implements AapHandler {
 
   private async negotiateDriver(options: AcpAdapterOptions): Promise<void> {
     const clientInfo = options.clientInfo ?? {
-      name: "anywhere-agent-protocol",
-      title: "Anywhere Agent Protocol ACP Adapter",
+      name: "afield-agent-protocol",
+      title: "Afield Agent Protocol ACP Adapter",
       version: "0.1.0",
     };
     const pref = options.preferredVersion ?? "auto";

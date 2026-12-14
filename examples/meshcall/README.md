@@ -1,6 +1,6 @@
 # MeshCall 示例（`examples/meshcall/`）
 
-演示如何通过 [MeshCall](https://github.com/t4wefan/meshcall) 提供 **Anywhere Agent Protocol（AAP v0.1）** 会话服务，并在客户端用 `AapClient` 和 `applyWatchEvent` 归约会话状态。
+演示如何通过 [MeshCall](https://github.com/t4wefan/meshcall) 提供 **Afield Agent Protocol（AAP v0.1）** 会话服务，并在客户端用 `AapClient` 和 `applyWatchEvent` 归约会话状态。
 
 ## 流程
 

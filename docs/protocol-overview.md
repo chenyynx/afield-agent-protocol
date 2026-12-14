@@ -1,6 +1,6 @@
 # 设计说明
 
-**Anywhere Agent Protocol（AAP）** 是一个把 Agent 运行时和客户端分开的会话协议，面向会话需要跨进程、跨设备访问的场景。
+**Afield Agent Protocol（AAP）** 是一个把 Agent 运行时和客户端分开的会话协议，面向会话需要跨进程、跨设备访问的场景。
 
 本文说明 AAP 想解决的问题、整体分层、几个主要机制的设计理由，以及它与 **ACP（Agent Client Protocol v1 / v2）** 的区别和桥接方式。
 
@@ -37,7 +37,7 @@ flowchart TB
   subgraph Runtimes["Agent 运行时与适配器"]
     Native["原生实现 AAP 的 Agent"]
     Direct["原生协议适配器<br/>Claude Code（Agent SDK）· Codex（app-server）· Antigravity（agy acp + 本地数据）"]
-    AcpBridge["ACP 适配器<br/>@anywhere-labs/aap-adapter-acp（ACP v2 / v1）"]
+    AcpBridge["ACP 适配器<br/>@afield/aap-adapter-acp（ACP v2 / v1）"]
   end
 
   Clients <--> Protocol
@@ -96,7 +96,7 @@ flowchart TB
 
 ## 4. 与 ACP（v1 / v2）的对比
 
-[Agent Client Protocol（ACP）](https://agentclientprotocol.com) 是编辑器与本地 Agent 子进程之间的互操作协议。AAP 面向的是跨进程、多客户端的场景，因此在几个地方做了不同选择，并通过 [`@anywhere-labs/aap-adapter-acp`](../adapters/acp/README.md) 接入 ACP v2 和 v1 的 Agent：
+[Agent Client Protocol（ACP）](https://agentclientprotocol.com) 是编辑器与本地 Agent 子进程之间的互操作协议。AAP 面向的是跨进程、多客户端的场景，因此在几个地方做了不同选择，并通过 [`@afield/aap-adapter-acp`](../adapters/acp/README.md) 接入 ACP v2 和 v1 的 Agent：
 
 | 方面 | ACP（v1 与 v2） | AAP（v0.1） | 适配器的处理方式 |
 | --- | --- | --- | --- |

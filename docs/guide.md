@@ -1,6 +1,6 @@
 # SDK 使用指南
 
-本文介绍如何用 `@anywhere-labs/aap` 和 `@anywhere-labs/aap-adapter-acp` 编写客户端、实现 Agent 服务端，以及选择传输层。字段和状态机规则以 [`spec/v0.1/protocol.md`](../spec/v0.1/protocol.md) 为准。
+本文介绍如何用 `@afield/aap` 和 `@afield/aap-adapter-acp` 编写客户端、实现 Agent 服务端，以及选择传输层。字段和状态机规则以 [`spec/v0.1/protocol.md`](../spec/v0.1/protocol.md) 为准。
 
 ---
 
@@ -13,7 +13,7 @@
 `watchSessions` 维护一个会话列表。用户选择工作目录或调整草稿配置时，可以调用 `inspectContext` 获取该目录下的 `selections`、`commands` 和 `capabilities`，此时会话还不存在：
 
 ```typescript
-import { applySessionsWatchEvent, type AapClient, type Session } from "@anywhere-labs/aap";
+import { applySessionsWatchEvent, type AapClient, type Session } from "@afield/aap";
 
 let sessions: Session[] = [];
 
@@ -39,7 +39,7 @@ import {
   applyWatchEvent,
   mergeTimelineSlice,
   type ClientSessionView,
-} from "@anywhere-labs/aap";
+} from "@afield/aap";
 
 let view: ClientSessionView | undefined;
 
@@ -161,7 +161,7 @@ const wsClient = await connectWebSocket("wss://agent.example.com", {
 
 ```typescript
 import { generateE2EKey, Mesh, Router } from "meshcall";
-import { connectMeshCall, createAapMeshServices } from "@anywhere-labs/aap/meshcall";
+import { connectMeshCall, createAapMeshServices } from "@afield/aap/meshcall";
 
 const router = new Router("wss://router.example.com");
 const hostKeys = await generateE2EKey();

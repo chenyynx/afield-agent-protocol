@@ -1,6 +1,6 @@
 # 适配器（`adapters/`）
 
-这里的适配器把各类外部 Agent 运行时包装成 **Anywhere Agent Protocol（AAP）** 的 `AapHandler`。
+这里的适配器把各类外部 Agent 运行时包装成 **Afield Agent Protocol（AAP）** 的 `AapHandler`。
 
 适配器遵循几条共同约定：
 
@@ -10,9 +10,9 @@
 
 | 包名 / 目录 | 状态 | 说明 |
 | --- | --- | --- |
-| [`@anywhere-labs/aap-adapter-acp`](acp/README.md)（`adapters/acp/`） | 已完成 | ACP v2 / v1 适配器（版本协商、权限与提问转为 `Interaction`、计划与子代理映射为 `Slot`） |
-| [`@anywhere-labs/aap-adapter-claude`](claude/README.md)（`adapters/claude/`） | 已完成 | Claude Code 适配器，经 Claude Agent SDK 驱动（非 ACP） |
-| [`@anywhere-labs/aap-adapter-codex`](codex/README.md)（`adapters/codex/`） | 已完成 | Codex 适配器，经 `codex app-server` JSON-RPC 驱动（非 ACP） |
-| [`@anywhere-labs/aap-adapter-agy`](agy/README.md)（`adapters/agy/`） | 已完成 | Antigravity 适配器，经 `agy acp` 驱动，并读取本地数据目录补全历史、标题与子代理 |
+| [`@afield/aap-adapter-acp`](acp/README.md)（`adapters/acp/`） | 已完成 | ACP v2 / v1 适配器（版本协商、权限与提问转为 `Interaction`、计划与子代理映射为 `Slot`） |
+| [`@afield/aap-adapter-claude`](claude/README.md)（`adapters/claude/`） | 已完成 | Claude Code 适配器，经 Claude Agent SDK 驱动（非 ACP） |
+| [`@afield/aap-adapter-codex`](codex/README.md)（`adapters/codex/`） | 已完成 | Codex 适配器，经 `codex app-server` JSON-RPC 驱动（非 ACP） |
+| [`@afield/aap-adapter-agy`](agy/README.md)（`adapters/agy/`） | 已完成 | Antigravity 适配器，经 `agy acp` 驱动，并读取本地数据目录补全历史、标题与子代理 |
 
-各适配器共用的子进程启动、stdio JSON-RPC 连接和错误映射工具位于 [`@anywhere-labs/aap/adapters`](../packages/aap-ts/src/adapters.ts)。
+各适配器共用的子进程启动、stdio JSON-RPC 连接和错误映射工具位于 [`@afield/aap/adapters`](../packages/aap-ts/src/adapters.ts)。

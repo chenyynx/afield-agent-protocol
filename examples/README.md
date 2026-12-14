@@ -1,6 +1,6 @@
 # 示例（`examples/`）
 
-可独立运行的 **Anywhere Agent Protocol（AAP）** 服务端与客户端示例。
+可独立运行的 **Afield Agent Protocol（AAP）** 服务端与客户端示例。
 
 | 目录 | 传输 | 运行命令 | 说明 |
 | --- | --- | --- | --- |

@@ -1,6 +1,6 @@
-# `@anywhere-labs/aap-adapter-acp`
+# `@afield/aap-adapter-acp`
 
-把遵循 **Agent Client Protocol（ACP v2 或 v1）** 的 Agent 进程接入 **Anywhere Agent Protocol（AAP v0.1）** 的适配器。
+把遵循 **Agent Client Protocol（ACP v2 或 v1）** 的 Agent 进程接入 **Afield Agent Protocol（AAP v0.1）** 的适配器。
 
 ## 工作方式
 
@@ -13,8 +13,8 @@
 ## 使用示例
 
 ```typescript
-import { serveWebSocket } from "@anywhere-labs/aap";
-import { AcpAgentAdapter, AcpJsonRpcConnection } from "@anywhere-labs/aap-adapter-acp";
+import { serveWebSocket } from "@afield/aap";
+import { AcpAgentAdapter, AcpJsonRpcConnection } from "@afield/aap-adapter-acp";
 
 const rpc = AcpJsonRpcConnection.spawn("my-acp-agent", ["--acp"]);
 const adapter = await AcpAgentAdapter.connect(rpc, {

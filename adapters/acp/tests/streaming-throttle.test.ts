@@ -3,7 +3,7 @@ import * as os from "node:os";
 import { PassThrough } from "node:stream";
 import test from "node:test";
 
-import { applyWatchEvent, type ClientSessionView, type WatchEvent } from "@anywhere-labs/aap";
+import { applyWatchEvent, type ClientSessionView, type WatchEvent } from "@afield/aap";
 
 import { AcpAgentAdapter, AcpJsonRpcConnection } from "../src/index.js";
 

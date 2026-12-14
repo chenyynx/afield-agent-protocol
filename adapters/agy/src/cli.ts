@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { serveStdio } from "@anywhere-labs/aap";
+import { serveStdio } from "@afield/aap";
 
 import { AgyAgentAdapter, type AgyAdapterOptions } from "./adapter.js";
 

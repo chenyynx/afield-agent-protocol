@@ -1,8 +1,8 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import * as readline from "node:readline";
 
-import { AapError } from "@anywhere-labs/aap";
-import { killChildProcessTree, resolveWindowsSpawnCommand, sanitizeChildEnv } from "@anywhere-labs/aap/adapters";
+import { AapError } from "@afield/aap";
+import { killChildProcessTree, resolveWindowsSpawnCommand, sanitizeChildEnv } from "@afield/aap/adapters";
 
 export type RpcId = number | string;
 /** Finish an outstanding handler without sending a second response after serverRequest/resolved. */

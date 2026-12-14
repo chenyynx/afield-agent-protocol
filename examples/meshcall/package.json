@@ -1,5 +1,5 @@
 {
-  "name": "@anywhere-labs/aap-example-meshcall",
+  "name": "@afield/aap-example-meshcall",
   "version": "0.1.0",
   "private": true,
   "type": "module",
@@ -8,7 +8,7 @@
     "start": "yarn build && MESHCALL_STRICT=1 node dist/src/demo.js"
   },
   "dependencies": {
-    "@anywhere-labs/aap": "0.1.0",
+    "@afield/aap": "0.1.0",
     "meshcall": "^0.5.0"
   }
 }

@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import type { CreateSessionRequest } from "@anywhere-labs/aap";
+import type { CreateSessionRequest } from "@afield/aap";
 import { CodexAdapter } from "../src/adapter.js";
 import { FakeRpc } from "./fake-rpc.js";
 
@@ -837,7 +837,7 @@ test("exposes /compact command and runs thread/compact/start with running and co
     const notices = done.turns[0]!.items.filter((i) => i.type === "notice" && i.kind === "compaction");
     assert.equal(notices.length, 1, "thread/compacted must not duplicate the contextCompaction notice");
     assert.equal(notices[0]?.ext?.["aap/status"], "completed");
-    assert.deepEqual(notices[0]?.ext?.["aa/compaction"], { tokens_before: 96000, tokens_after: 14000 });
+    assert.deepEqual(notices[0]?.ext?.["afield/compaction"], { tokens_before: 96000, tokens_after: 14000 });
   } finally {
     await adapter.close();
   }

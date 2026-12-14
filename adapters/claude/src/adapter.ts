@@ -43,7 +43,7 @@ import {
   type ToolItem,
   type Turn,
   type WatchEvent,
-} from "@anywhere-labs/aap";
+} from "@afield/aap";
 import {
   isWindowsPosixShim,
   mapElicitationFields,
@@ -52,7 +52,7 @@ import {
   resolveWindowsCmdShimToJs,
   sanitizeChildEnv,
   type ElicitationRequestedSchema,
-} from "@anywhere-labs/aap/adapters";
+} from "@afield/aap/adapters";
 import * as sdk from "@anthropic-ai/claude-agent-sdk";
 import type {
   ElicitationRequest,
@@ -319,7 +319,7 @@ const DEFAULT_TITLE = "New conversation";
 /** How the first user message of the session file Claude Code writes after a compaction begins. */
 const CONTINUATION_MARKER = COMPACTION_MARKER;
 /** Tag this adapter puts on a session it forked, so the fork stays its own conversation instead of folding back. */
-const AA_FORK_TAG = "aa-fork";
+const AFIELD_FORK_TAG = "afield-fork";
 
 /** One line of a Claude transcript, as far as hydration and compaction folding read it. */
 interface TranscriptRecord {
@@ -674,7 +674,7 @@ export class ClaudeAgentAdapter implements AapHandler {
           // A resume copies the conversation into another session file, which keeps every message uuid — including
           // the first one. Two transcripts that open with the same user message are one conversation.
           const identity = await this.transcriptIdentity(info.sessionId);
-          const forked = info.tag === AA_FORK_TAG;
+          const forked = info.tag === AFIELD_FORK_TAG;
           if (identity && !forked) {
             const root = this.familyRoot.get(identity);
             const host = root && root !== info.sessionId ? this.states.get(root) : undefined;
@@ -1175,7 +1175,7 @@ export class ClaudeAgentAdapter implements AapHandler {
       ...(upTo ? { upToMessageId: upTo } : {}),
     });
     // A fork is a conversation the user asked for: tag it so refreshSessions keeps it apart from its source.
-    await this.sdk.tagSession(forked.sessionId, AA_FORK_TAG, { dir: st.cwd }).catch(() => undefined);
+    await this.sdk.tagSession(forked.sessionId, AFIELD_FORK_TAG, { dir: st.cwd }).catch(() => undefined);
     const next = this.newState(forked.sessionId, st.cwd, true);
     next.model = st.model;
     next.effort = st.effort;

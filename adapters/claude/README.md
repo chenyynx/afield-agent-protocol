@@ -1,4 +1,4 @@
-# @anywhere-labs/aap-adapter-claude
+# @afield/aap-adapter-claude
 
 First-party native AAP adapter for Claude Code, driven through the Claude Agent SDK (not ACP).
 
@@ -7,9 +7,9 @@ First-party native AAP adapter for Claude Code, driven through the Claude Agent 
 - Model, effort and permission-mode selections
 
 ```ts
-import { ClaudeAgentAdapter } from "@anywhere-labs/aap-adapter-claude";
+import { ClaudeAgentAdapter } from "@afield/aap-adapter-claude";
 ```
 
 The `aap-adapter-claude` binary serves the adapter over MeshCall.
 
-Source and tests: <https://github.com/anywhere-labs/anywhere-agent-protocol> (`adapters/claude`).
+Source and tests: <https://github.com/chenyynx/afield-agent-protocol> (`adapters/claude`).

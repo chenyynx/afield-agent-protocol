@@ -1,4 +1,4 @@
-import type { AuthMethod, Selection, SelectionValue } from "@anywhere-labs/aap";
+import type { AuthMethod, Selection, SelectionValue } from "@afield/aap";
 
 import type {
   AcpContentBlock,

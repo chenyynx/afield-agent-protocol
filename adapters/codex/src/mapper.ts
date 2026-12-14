@@ -6,7 +6,7 @@ import {
   type SessionCapabilities,
   type ToolItem,
   type ToolKind,
-} from "@anywhere-labs/aap";
+} from "@afield/aap";
 
 type ModeTone = "accent" | "warning" | "danger";
 

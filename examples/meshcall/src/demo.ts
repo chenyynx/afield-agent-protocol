@@ -4,11 +4,11 @@ import {
   cap,
   type ClientSessionView,
   type Session,
-} from "@anywhere-labs/aap";
-import { connectMeshCall, createAapMeshServices } from "@anywhere-labs/aap/meshcall";
+} from "@afield/aap";
+import { connectMeshCall, createAapMeshServices } from "@afield/aap/meshcall";
 
 /**
- * Recommended MeshCall transport showcase for Anywhere Agent Protocol (AAP).
+ * Recommended MeshCall transport showcase for Afield Agent Protocol (AAP).
  * Run with: `yarn --cwd examples/meshcall start`
  */
 async function main() {
@@ -17,7 +17,7 @@ async function main() {
     const routerEndpoint = new Router(router.url);
 
     // Minimal inline AAP Agent hosted on MeshCall (`targeted: true`, `instanceId: "devbox-1"`)
-    const { AapSessionEngine } = await import("@anywhere-labs/aap");
+    const { AapSessionEngine } = await import("@afield/aap");
     const engine = new AapSessionEngine();
     engine.upsertAgent({
       id: "demo-agent",

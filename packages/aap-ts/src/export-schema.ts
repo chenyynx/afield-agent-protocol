@@ -62,7 +62,7 @@ export function buildProtocolJsonSchema(): Record<string, unknown> {
 
   return {
     $schema: "https://json-schema.org/draft/2020-12/schema",
-    title: "Anywhere Agent Protocol (AAP) v0.1",
+    title: "Afield Agent Protocol (AAP) v0.1",
     protocol_version: "0.1",
     $defs: definitions,
   };

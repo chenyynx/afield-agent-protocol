@@ -1,10 +1,10 @@
-# Anywhere Agent Protocol — Agent 工作指南
+# Afield Agent Protocol — Agent 工作指南
 
 本文件面向在本仓库中工作的编码 Agent。面向使用者的介绍见 [README.md](README.md)，文档索引见 [docs/README.md](docs/README.md)。修改规范、Schema、SDK 或适配器前请先阅读本文件。
 
 ## 项目定位
 
-**Anywhere Agent Protocol（AAP）** 是面向编程与通用 AI Agent 的会话协议与多传输层运行时仓库，涵盖 Agent 发现与认证、新建前上下文预取、会话生命周期、二维单调时间线（`Timeline`）、二级懒加载槽位（`Slots`）、声明式配置项（`Selections`）、斜杠命令（`Commands`）与状态化交互（`Interactions`）。
+**Afield Agent Protocol（AAP）** 是面向编程与通用 AI Agent 的会话协议与多传输层运行时仓库，涵盖 Agent 发现与认证、新建前上下文预取、会话生命周期、二维单调时间线（`Timeline`）、二级懒加载槽位（`Slots`）、声明式配置项（`Selections`）、斜杠命令（`Commands`）与状态化交互（`Interactions`）。
 
 仓库内的核心 SDK、适配器、示例与一致性测试均设计为可在无外部业务服务端、无图形界面（headless）的环境中独立构建与验证。
 
@@ -13,11 +13,11 @@
 | 目录 | 内容 | 技术栈 |
 | --- | --- | --- |
 | `spec/v0.1/` | 逻辑协议规范、状态机不变量、传输绑定规范及自动导出的 `schema.json` | Markdown / JSON Schema |
-| `packages/aap-ts/` | `@anywhere-labs/aap`：Zod v4 Schema 真源、纯函数归约器、`AapSessionEngine`、四类传输绑定，以及适配器共用工具子路径 `@anywhere-labs/aap/adapters` | TypeScript、Node.js 20+、Yarn |
-| `adapters/acp/` | `@anywhere-labs/aap-adapter-acp`：ACP v2 / v1 自动协商双驱动适配器 | TypeScript、Yarn |
-| `adapters/claude/` | `@anywhere-labs/aap-adapter-claude`：经 Claude Agent SDK 驱动 Claude Code 的原生适配器 | TypeScript、Claude Agent SDK |
-| `adapters/codex/` | `@anywhere-labs/aap-adapter-codex`：经 `codex app-server` JSON-RPC 驱动 Codex 的原生适配器 | TypeScript、Yarn |
-| `adapters/agy/` | `@anywhere-labs/aap-adapter-agy`：经 `agy acp` 驱动并读取本地数据目录的 Antigravity 适配器 | TypeScript、Yarn |
+| `packages/aap-ts/` | `@afield/aap`：Zod v4 Schema 真源、纯函数归约器、`AapSessionEngine`、四类传输绑定，以及适配器共用工具子路径 `@afield/aap/adapters` | TypeScript、Node.js 20+、Yarn |
+| `adapters/acp/` | `@afield/aap-adapter-acp`：ACP v2 / v1 自动协商双驱动适配器 | TypeScript、Yarn |
+| `adapters/claude/` | `@afield/aap-adapter-claude`：经 Claude Agent SDK 驱动 Claude Code 的原生适配器 | TypeScript、Claude Agent SDK |
+| `adapters/codex/` | `@afield/aap-adapter-codex`：经 `codex app-server` JSON-RPC 驱动 Codex 的原生适配器 | TypeScript、Yarn |
+| `adapters/agy/` | `@afield/aap-adapter-agy`：经 `agy acp` 驱动并读取本地数据目录的 Antigravity 适配器 | TypeScript、Yarn |
 | `examples/meshcall/` | 基于 MeshCall `LocalRouter` 承载 AAP 会话服务的可运行示例 | TypeScript、MeshCall |
 | `conformance/` | 跨 `stdio`、`WebSocket`、`HTTP+SSE`、`MeshCall + Noise_IK E2EE` 的一致性测试 | TypeScript、`node:test` |
 | `docs/` | 架构设计与核心机制、SDK 接入实战指南 | Markdown |
@@ -49,4 +49,4 @@
   yarn test
   yarn --cwd examples/meshcall start
   ```
-- **仓库卫生**：不提交包管理器锁文件（`yarn.lock`、`uv.lock`、`package-lock.json`）、`dist/` 构建产物、`.env` 凭据或未脱敏路径。新增 Python 包时统一使用 `uv`、`pydantic`、`httpx` 与 `loguru`。
+- **仓库卫生**：依赖锁文件（`yarn.lock`）提交进 git；不提交 `dist/` 构建产物、`.env` 凭据或未脱敏路径。新增 Python 包时统一使用 `uv`、`pydantic`、`httpx` 与 `loguru`。

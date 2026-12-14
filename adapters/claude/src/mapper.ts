@@ -12,8 +12,8 @@ import {
   type ToolItem,
   type ToolKind,
   type Turn,
-} from "@anywhere-labs/aap";
-import { formatSlashCommandLine } from "@anywhere-labs/aap/adapters";
+} from "@afield/aap";
+import { formatSlashCommandLine } from "@afield/aap/adapters";
 import type { ModelInfo } from "@anthropic-ai/claude-agent-sdk";
 
 type ModeTone = "accent" | "warning" | "danger";

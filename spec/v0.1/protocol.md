@@ -1,8 +1,8 @@
-# Anywhere Agent Protocol 逻辑协议规范 v0.1 (`aap/0.1`)
+# Afield Agent Protocol 逻辑协议规范 v0.1 (`aap/0.1`)
 
 配套规范：[状态机与通信不变量](invariants.md) · [传输层绑定规范](transports.md) · [JSON Schema (`schema.json`)](schema.json)
 
-Anywhere Agent Protocol（AAP）定义客户端（桌面工作台、Web 应用、移动应用、CLI 或自动化编排器）与 Agent 运行时（原生 AAP Agent、多 Agent 宿主或协议适配器）之间的会话协议。
+Afield Agent Protocol（AAP）定义客户端（桌面工作台、Web 应用、移动应用、CLI 或自动化编排器）与 Agent 运行时（原生 AAP Agent、多 Agent 宿主或协议适配器）之间的会话协议。
 
 AAP 通过客户端发起的**一元调用（Unary）**与**服务端流（Server Stream）**承载全部交互，将会话建模为一份可随时读取快照、按需分页历史并向多端实时投影更新的状态对象。本规范定义的所有数据结构、方法语义与状态流转规则均独立于底层物理传输协议。
 

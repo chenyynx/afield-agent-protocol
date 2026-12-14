@@ -132,8 +132,8 @@ test("unsupported sampling, invalid output or a failed rename retain the preview
 });
 
 test("interrupted first turn with attachment never leaks local workspace or attachment path into title", async (t) => {
-  const cwd = "/Users/t4wefan/code/github/Agents-Anywhere";
-  const attachmentPath = `${cwd}/.agents-anywhere/attachments/mxma887t-d8b6b6d04587-aa_产品-context.md`;
+  const cwd = "/Users/example/code/github/Afield";
+  const attachmentPath = `${cwd}/.afield/attachments/mxma887t-d8b6b6d04587-af_产品-context.md`;
   const rpc = new FakeRpc();
   rpc.willRespond("initialize", {});
   rpc.willRespond("model/list", { data: [] });
@@ -149,7 +149,7 @@ test("interrupted first turn with attachment never leaks local workspace or atta
       session_id: "t-att",
       client_msg_id: "msg-1",
       parts: [
-        { type: "attachment", path: attachmentPath, name: "aa_产品-context.md", media_type: "text/markdown" },
+        { type: "attachment", path: attachmentPath, name: "af_产品-context.md", media_type: "text/markdown" },
         { type: "text", text: "你怎么想" },
       ],
     },
@@ -193,7 +193,7 @@ test("interrupted first turn with attachment never leaks local workspace or atta
         id: "t-win",
         cwd: "C:\\Users\\Alice Smith\\My Project",
         name: null,
-        preview: "@C:\\Users\\Alice Smith\\My Project\\.agents-anywhere\\attachments\\s1\\mxma887t-d8b6b6d04587-report.pdf请总结",
+        preview: "@C:\\Users\\Alice Smith\\My Project\\.afield\\attachments\\s1\\mxma887t-d8b6b6d04587-report.pdf请总结",
         createdAt: 1797192850,
         updatedAt: 1797192850,
       },
@@ -212,17 +212,17 @@ test("interrupted first turn with attachment never leaks local workspace or atta
   const { sessions } = await adapter.getSessions({}, {});
   const byId = new Map(sessions.map((s) => [s.id, s.title]));
   assert.equal(byId.get("t-att"), "你怎么想");
-  assert.equal(byId.get("t-att-only"), "aa_产品-context.md");
+  assert.equal(byId.get("t-att-only"), "af_产品-context.md");
   assert.equal(byId.get("t-win"), "请总结");
   assert.equal(byId.get("t-fileref"), "@web-v3/app/page.tsx#L10-20 修复这里");
 });
 
 test("rejects sampled titles that return raw workspace or attachment paths, but accepts titles mentioning API paths", async (t) => {
-  const cwd = "/Users/t4wefan/code/github/Agents-Anywhere";
+  const cwd = "/Users/example/code/github/Afield";
   for (const bad of [
     cwd,
     `@${cwd}`,
-    `${cwd}/.agents-anywhere/attachments/mxma887t-d8b6b6d04587-a.md`,
+    `${cwd}/.afield/attachments/mxma887t-d8b6b6d04587-a.md`,
     "/Users/t4wefan/code/other-repo",
     "C:\\Users\\alice\\repo",
   ]) {

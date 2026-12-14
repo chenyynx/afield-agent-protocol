@@ -5,7 +5,7 @@ import * as path from "node:path";
 import { PassThrough } from "node:stream";
 import { afterEach, describe, it } from "node:test";
 
-import { AapError, type CallOptions } from "@anywhere-labs/aap";
+import { AapError, type CallOptions } from "@afield/aap";
 
 import { AgyAgentAdapter } from "../src/adapter.js";
 import { AgyJsonRpcConnection } from "../src/jsonrpc.js";

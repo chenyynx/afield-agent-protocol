@@ -40,11 +40,11 @@ import {
   type Turn,
   type UsageSummary,
   type WatchEvent,
-} from "@anywhere-labs/aap";
+} from "@afield/aap";
 import {
   mapElicitationInputToContent,
   type ElicitationRequestedSchema,
-} from "@anywhere-labs/aap/adapters";
+} from "@afield/aap/adapters";
 
 import { createProcessAgyCliRunner, groupAgyModelFamilies, type AgyCliRunner } from "./cli-runner.js";
 import { JsonRpcRemoteError, type AgyReverseRequestContext } from "./jsonrpc.js";
@@ -504,7 +504,7 @@ export class AgyAgentAdapter implements AapHandler {
     // round trip or a language-server start, so keep it for minutes, not seconds.
     this.catalogCacheTtlMs = options.catalogCacheTtlMs ?? 10 * 60_000;
     const digest = createHash("sha256").update(`${this.geminiDir}\u0000${this.agentId}`).digest("hex").slice(0, 16);
-    this.catalogCacheFile = path.join(os.tmpdir(), `aa-agy-model-catalog-${digest}.json`);
+    this.catalogCacheFile = path.join(os.tmpdir(), `afield-agy-model-catalog-${digest}.json`);
     this.loadCatalogCache();
     const agyCommand = options.agyCommand ?? process.env.AGY_BIN ?? "agy";
     this.cli = options.cliRunner ?? createProcessAgyCliRunner(agyCommand, { env: options.env });
@@ -3565,7 +3565,7 @@ export class AgyAgentAdapter implements AapHandler {
             acc.tokensBeforeCompact != null && tokensAfter != null
               ? {
                   ...(existing?.ext ?? {}),
-                  "aa/compaction": {
+                  "afield/compaction": {
                     tokens_before: acc.tokensBeforeCompact,
                     tokens_after: tokensAfter,
                   },

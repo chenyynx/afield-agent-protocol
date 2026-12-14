@@ -1,4 +1,4 @@
-import { AapError } from "@anywhere-labs/aap";
+import { AapError } from "@afield/aap";
 
 import {
   AgyJsonRpcConnection,

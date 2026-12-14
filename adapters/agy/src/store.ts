@@ -12,7 +12,7 @@ import {
   type ToolItem,
   type ToolKind,
   type Turn,
-} from "@anywhere-labs/aap";
+} from "@afield/aap";
 
 import type { AgyAnnotation, AgyStoredSummary } from "./types.js";
 

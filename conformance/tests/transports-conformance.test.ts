@@ -12,8 +12,8 @@ import {
   serveWebSocket,
   type AapClient,
   type ClientSessionView,
-} from "@anywhere-labs/aap";
-import { connectMeshCall, createAapMeshServices } from "@anywhere-labs/aap/meshcall";
+} from "@afield/aap";
+import { connectMeshCall, createAapMeshServices } from "@afield/aap/meshcall";
 import { generateE2EKey, LocalRouter, Mesh, Router } from "meshcall";
 
 import { ReferenceAapAgent } from "../src/reference-agent.js";

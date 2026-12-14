@@ -4,7 +4,7 @@ import os from 'node:os';
 import * as path from 'node:path';
 import { afterEach, describe, it } from 'node:test';
 
-import type { CallOptions, ContentPart, Interaction, Snapshot } from '@anywhere-labs/aap';
+import type { CallOptions, ContentPart, Interaction, Snapshot } from '@afield/aap';
 
 import { ClaudeAgentAdapter, resolveClaudeCodeExecutable, type ClaudeAdapterOptions } from '../src/adapter.js';
 import { FakeSdk, assistantMsg, userMsg } from './fake-sdk.js';
@@ -281,7 +281,7 @@ describe('ClaudeAgentAdapter — compaction', () => {
     const createdAt = Date.now() - 60_000;
     for (const [id, tag, at] of [
       ['s-src', undefined, createdAt],
-      ['s-fork', 'aa-fork', createdAt + 30_000],
+      ['s-fork', 'afield-fork', createdAt + 30_000],
     ] as const) {
       h.fake.addSession({
         id,

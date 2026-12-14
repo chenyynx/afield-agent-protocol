@@ -90,7 +90,7 @@ AAP 的全部业务交互由客户端发起的一元调用（Unary）与服务�
 
 ## 3. `MeshCall` 传输绑定（跨语言与分布式路由传输层）
 
-在跨语言协作（TypeScript、Python、Go、Swift、Kotlin）、通过边缘 Router 寻址多台工作站或需要端到端加密（E2EE）的场景下，AAP 通过 `@anywhere-labs/aap/meshcall` 直接映射到 [MeshCall](https://github.com/t4wefan/meshcall)（`v0.5.0+`）。
+在跨语言协作（TypeScript、Python、Go、Swift、Kotlin）、通过边缘 Router 寻址多台工作站或需要端到端加密（E2EE）的场景下，AAP 通过 `@afield/aap/meshcall` 直接映射到 [MeshCall](https://github.com/t4wefan/meshcall)（`v0.5.0+`）。
 
 ### 3.1 定向服务契约（`targeted: true`）与流控复用
 

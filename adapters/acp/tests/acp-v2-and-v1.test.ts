@@ -13,7 +13,7 @@ import {
   connectStdio,
   serveStdio,
   type ClientSessionView,
-} from "@anywhere-labs/aap";
+} from "@afield/aap";
 
 import { AcpAgentAdapter, AcpJsonRpcConnection, JsonRpcRemoteError } from "../src/index.js";
 

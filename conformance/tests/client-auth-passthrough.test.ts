@@ -10,7 +10,7 @@ import {
   connectWebSocket,
   createHttpSseListener,
   createWebSocketFramePeer,
-} from "@anywhere-labs/aap";
+} from "@afield/aap";
 import { WebSocketServer } from "ws";
 
 import { ReferenceAapAgent } from "../src/reference-agent.js";

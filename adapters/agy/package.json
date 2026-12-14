@@ -1,7 +1,7 @@
 {
-  "name": "@anywhere-labs/aap-adapter-agy",
+  "name": "@afield/aap-adapter-agy",
   "version": "0.1.0",
-  "description": "First-party native Anywhere Agent Protocol (AAP) adapter for Antigravity (agy)",
+  "description": "First-party native Afield Agent Protocol (AAP) adapter for Antigravity (agy)",
   "license": "MIT",
   "type": "module",
   "main": "dist/src/index.js",
@@ -30,6 +30,6 @@
     "test": "yarn build && node --no-warnings=ExperimentalWarning --test dist/tests/*.test.js"
   },
   "dependencies": {
-    "@anywhere-labs/aap": "0.1.0"
+    "@afield/aap": "0.1.0"
   }
 }

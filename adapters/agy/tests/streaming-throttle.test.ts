@@ -4,7 +4,7 @@ import os from "node:os";
 import * as path from "node:path";
 import test from "node:test";
 
-import { applyWatchEvent, type ClientSessionView } from "@anywhere-labs/aap";
+import { applyWatchEvent, type ClientSessionView } from "@afield/aap";
 
 import { AgyAgentAdapter } from "../src/adapter.js";
 import type { AgyCliRunner } from "../src/cli-runner.js";

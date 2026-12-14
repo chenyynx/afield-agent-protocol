@@ -32,7 +32,7 @@ import {
   type Snapshot,
   type TimelineSlice,
   type WatchEvent,
-} from "@anywhere-labs/aap";
+} from "@afield/aap";
 
 function defaultSelections(model = "claude-sonnet-4-6", mode = "code"): Selection[] {
   const supportsMaxEffort = model.includes("opus");
@@ -114,7 +114,7 @@ export class ReferenceAapAgent implements AapHandler {
       status: "ready",
       auth: {
         status: "authenticated",
-        account_label: "dev@anywhere.local",
+        account_label: "dev@afield.local",
         methods: [],
       },
       capabilities: {

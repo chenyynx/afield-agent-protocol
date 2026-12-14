@@ -1,7 +1,7 @@
 {
-  "name": "@anywhere-labs/aap",
+  "name": "@afield/aap",
   "version": "0.1.0",
-  "description": "Anywhere Agent Protocol (AAP) core schemas, session engine, state reducers, and transports (stdio, WebSocket, HTTP+SSE, MeshCall)",
+  "description": "Afield Agent Protocol (AAP) core schemas, session engine, state reducers, and transports (stdio, WebSocket, HTTP+SSE, MeshCall)",
   "license": "MIT",
   "type": "module",
   "main": "dist/src/index.js",

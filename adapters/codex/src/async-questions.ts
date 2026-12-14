@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { AapError, type AapSessionEngine, type ContentPart, type FormField, type Interaction } from "@anywhere-labs/aap";
+import { AapError, type AapSessionEngine, type ContentPart, type FormField, type Interaction } from "@afield/aap";
 
 const METHOD = "request_user_input_async";
 const REPLY_START = "<send_user_message_question_reply>";

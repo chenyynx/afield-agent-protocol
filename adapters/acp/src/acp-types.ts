@@ -1,4 +1,4 @@
-// ACP (Agent Client Protocol) v1 & v2 wire shapes used by `@anywhere-labs/aap-adapter-acp`.
+// ACP (Agent Client Protocol) v1 & v2 wire shapes used by `@afield/aap-adapter-acp`.
 
 export type JsonRpcId = string | number;
 

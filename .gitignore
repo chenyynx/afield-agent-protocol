@@ -5,9 +5,6 @@ node_modules/
 dist/
 build/
 .turbo/
-yarn.lock
-package-lock.json
-pnpm-lock.yaml
 
 # Python
 .venv/
@@ -15,12 +12,11 @@ __pycache__/
 *.py[cod]
 .pytest_cache/
 .ruff_cache/
-uv.lock
 
 # Environment & logs
 .env
 .env.*
 *.log
 
-# Pack output (vendor tarballs are committed in Agents-Anywhere, not here)
+# Pack output (vendor tarballs are committed in Afield, not here)
 *.tgz

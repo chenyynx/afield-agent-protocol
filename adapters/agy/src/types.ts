@@ -1,4 +1,4 @@
-// Wire protocol and local storage types for `@anywhere-labs/aap-adapter-agy`.
+// Wire protocol and local storage types for `@afield/aap-adapter-agy`.
 
 export type JsonRpcId = string | number;
 

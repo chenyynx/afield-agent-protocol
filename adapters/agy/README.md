@@ -1,6 +1,6 @@
-# `@anywhere-labs/aap-adapter-agy`
+# `@afield/aap-adapter-agy`
 
-把 Antigravity（`agy`）接入 **Anywhere Agent Protocol（AAP v0.1）** 的第一方适配器。底层通过 `agy acp`（ACP v1 over JSON-RPC 2.0 stdio）驱动，历史、标题和子代理则直接读取 Antigravity 的本地数据目录。
+把 Antigravity（`agy`）接入 **Afield Agent Protocol（AAP v0.1）** 的第一方适配器。底层通过 `agy acp`（ACP v1 over JSON-RPC 2.0 stdio）驱动，历史、标题和子代理则直接读取 Antigravity 的本地数据目录。
 
 ## 工作方式
 
@@ -15,8 +15,8 @@
 ## 使用示例
 
 ```typescript
-import { serveStdio } from "@anywhere-labs/aap";
-import { AgyAgentAdapter } from "@anywhere-labs/aap-adapter-agy";
+import { serveStdio } from "@afield/aap";
+import { AgyAgentAdapter } from "@afield/aap-adapter-agy";
 
 const adapter = await AgyAgentAdapter.connect({
   geminiDir: "/Users/me/.gemini",

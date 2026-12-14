@@ -6,8 +6,8 @@ import * as path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { afterEach, describe, it } from "node:test";
 
-import type { CallOptions, ContentPart, Snapshot } from "@anywhere-labs/aap";
-import { AapError } from "@anywhere-labs/aap";
+import type { CallOptions, ContentPart, Snapshot } from "@afield/aap";
+import { AapError } from "@afield/aap";
 
 import { AgyAgentAdapter, type AgyAdapterOptions } from "../src/adapter.js";
 import type { AgyCliRunner } from "../src/cli-runner.js";
@@ -765,14 +765,14 @@ describe("AgyAgentAdapter — untitled conversations and placeholders", () => {
     writeFileSync(path.join(logs, "transcript.jsonl"), "");
 
     // The server names the conversation; the summaries DB alone only has the first message.
-    fake.primary().sessionListEntries = [{ sessionId: id, title: "AA smoke antigravity" }];
+    fake.primary().sessionListEntries = [{ sessionId: id, title: "Afield smoke antigravity" }];
     const first = await adapter.getSessions({}, ctx);
-    assert.equal(first.sessions.find((item) => item.id === id)?.title, "AA smoke antigravity");
+    assert.equal(first.sessions.find((item) => item.id === id)?.title, "Afield smoke antigravity");
 
     // A refresh that sees only the summaries DB must not flip the sidebar back to the preview.
     fake.primary().sessionListEntries = [];
     const second = await adapter.getSessions({}, ctx);
-    assert.equal(second.sessions.find((item) => item.id === id)?.title, "AA smoke antigravity");
+    assert.equal(second.sessions.find((item) => item.id === id)?.title, "Afield smoke antigravity");
   });
 
   it("skips a session whose conversation file has no replayable history", async () => {
@@ -936,7 +936,7 @@ describe("AgyAgentAdapter — catalog disk cache", () => {
     const geminiDir = path.join(cacheRoot, "gemini");
     mkdirSync(geminiDir, { recursive: true });
     const digest = createHash("sha256").update(`${geminiDir}\u0000antigravity`).digest("hex").slice(0, 16);
-    const cacheFile = path.join(os.tmpdir(), `aa-agy-model-catalog-${digest}.json`);
+    const cacheFile = path.join(os.tmpdir(), `afield-agy-model-catalog-${digest}.json`);
     writeFileSync(
       cacheFile,
       JSON.stringify({
@@ -1243,7 +1243,7 @@ describe("AgyAgentAdapter — Local Permissions presets & settings.json sync", (
     const notice = completedTurn.items.find((it) => it.type === "notice" && it.kind === "compaction");
     assert.ok(notice && notice.type === "notice");
     assert.equal(notice.detail, "1. Task completed\n2. Ready for next prompt");
-    assert.deepEqual(notice.ext?.["aa/compaction"], { tokens_before: 145000, tokens_after: 18000 });
+    assert.deepEqual(notice.ext?.["afield/compaction"], { tokens_before: 145000, tokens_after: 18000 });
   });
 
   it("splits replayed /compact turns on session/load and re-attaches CHECKPOINT compaction summaries from transcript", async () => {

@@ -1,0 +1,3 @@
+upstream_repo=anywhere-labs/anywhere-agent-protocol
+upstream_commit=24d92b4cfc7b88cfc3f99ea1e2a00bb1487b11b2
+version=0.1.0

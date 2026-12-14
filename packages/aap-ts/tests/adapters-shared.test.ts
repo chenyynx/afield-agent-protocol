@@ -21,7 +21,7 @@ import {
   sanitizeChildEnv,
 } from "../src/adapters.js";
 
-describe("@anywhere-labs/aap/adapters shared primitives", () => {
+describe("@afield/aap/adapters shared primitives", () => {
   it("sanitizeChildEnv strips ELECTRON_RUN_AS_NODE from base and overlay", () => {
     const clean = sanitizeChildEnv(
       { PATH: "/usr/bin", ELECTRON_RUN_AS_NODE: "1" },

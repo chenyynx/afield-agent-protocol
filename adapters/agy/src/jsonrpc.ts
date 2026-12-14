@@ -10,7 +10,7 @@ import {
   type JsonRpcRequestHandler,
   type JsonRpcReverseRequestContext,
   type StdioJsonRpcSpawnOptions,
-} from "@anywhere-labs/aap/adapters";
+} from "@afield/aap/adapters";
 
 export { JsonRpcRemoteError, formatJsonRpcErrorMessage, sanitizeChildEnv };
 export type AgyReverseRequestContext = JsonRpcReverseRequestContext;

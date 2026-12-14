@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { applyWatchEvent, type ClientSessionView } from "@anywhere-labs/aap";
+import { applyWatchEvent, type ClientSessionView } from "@afield/aap";
 
 import { CodexAdapter } from "../src/adapter.js";
 import { FakeRpc } from "./fake-rpc.js";
