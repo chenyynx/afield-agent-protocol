@@ -353,6 +353,35 @@ const COMMAND_NAME_RE = /<command-name>([\s\S]*?)<\/command-name>/u;
 const COMMAND_ARGS_RE = /<command-args>([\s\S]*?)<\/command-args>/u;
 const LOCAL_CMD_OUT_RE = /<local-command-(?:stdout|stderr)>([\s\S]*?)<\/local-command-(?:stdout|stderr)>/gu;
 const HIDDEN_USER_RE = /^\s*<(local-command-caveat|local-command-stdout|local-command-stderr|system-reminder|task-notification|bash-stdout|bash-stderr)>/u;
+/// Claude Code writes image attachments as a synthetic user record next to the
+/// real prompt (or next to a tool result). It carries no user text.
+const IMAGE_PLACEHOLDER_RE = /^\s*\[Image: (?:source: (.+?), )?original \d+x\d+(?:, displayed at \d+x\d+)?\.[^\]]*\]\s*$/u;
+
+function imagePlaceholderPaths(content: unknown): string[] {
+  const blocks: string[] = [];
+  if (typeof content === "string") blocks.push(content);
+  else if (Array.isArray(content)) {
+    for (const b of content) {
+      if (isRec(b) && b.type === "text" && typeof b.text === "string") blocks.push(b.text);
+    }
+  }
+  const paths: string[] = [];
+  for (const block of blocks) {
+    const source = IMAGE_PLACEHOLDER_RE.exec(block)?.[1]?.trim();
+    if (source && (source.startsWith("/") || /^[A-Za-z]:[\\/]/u.test(source))) paths.push(source);
+  }
+  return paths;
+}
+
+function attachmentFromImagePlaceholder(source: string): Extract<ContentPart, { type: "attachment" }> {
+  const media = IMAGE_TYPES[extname(source).toLowerCase()];
+  return {
+    type: "attachment",
+    path: source,
+    name: basename(source),
+    ...(media ? { media_type: media } : {}),
+  };
+}
 
 /** Extracts visible output from a stored Claude `system/local_command` record (e.g. `<local-command-stdout>...</local-command-stdout>`). */
 export function localCommandOutputText(content: unknown): string | null {
@@ -430,7 +459,7 @@ export function userTextToParts(content: unknown): ContentPart[] | null {
       else if (b.type === "image") images += 1;
     }
   }
-  const visible = texts.filter((t) => !HIDDEN_USER_RE.test(t));
+  const visible = texts.filter((t) => !HIDDEN_USER_RE.test(t) && !IMAGE_PLACEHOLDER_RE.test(t));
   let text = visible.join("\n").trim();
   const parsedNotes = splitAttachmentNotes(text);
   text = parsedNotes.text;
@@ -536,6 +565,27 @@ export function buildHistory(messages: readonly HistoryMessage[], at: string): B
         if (parts) {
           cur = open(msg.uuid, msg.uuid);
           cur.items.push({ id: `u_${msg.uuid}`, seq: 0, type: "user", parts });
+        } else if (!hasToolResult && cur) {
+          // The source path for an image input arrives as a separate synthetic
+          // user record right after the real prompt. Fold it back into that
+          // prompt's `[image]` placeholders instead of opening a new turn.
+          const sources = imagePlaceholderPaths(content);
+          const userItem = sources.length > 0
+            ? [...cur.items].reverse().find((item) => item.type === "user")
+            : undefined;
+          if (sources.length > 0 && userItem?.type === "user") {
+            let itemParts = [...userItem.parts];
+            for (const source of sources) {
+              const placeholder = itemParts.findIndex((part) => part.type === "text" && part.text === "[image]");
+              if (placeholder < 0) break;
+              itemParts = [
+                ...itemParts.slice(0, placeholder),
+                attachmentFromImagePlaceholder(source),
+                ...itemParts.slice(placeholder + 1),
+              ];
+            }
+            userItem.parts = itemParts;
+          }
         }
       }
     } else if (msg.type === "assistant" && Array.isArray(content)) {
