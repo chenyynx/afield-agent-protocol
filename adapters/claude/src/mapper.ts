@@ -480,6 +480,7 @@ export function userTextToParts(content: unknown): ContentPart[] | null {
 
 /** How Claude Code opens the summary it writes for a compacted conversation. */
 export const COMPACTION_MARKER = "This session is being continued from a previous conversation";
+const NO_RESPONSE_MARKER = "No response requested.";
 
 /** The summary part of a compaction message, without Claude's boilerplate intro; `null` for anything else. */
 export function compactSummaryText(content: unknown): string | null {
@@ -590,10 +591,12 @@ export function buildHistory(messages: readonly HistoryMessage[], at: string): B
       }
     } else if (msg.type === "assistant" && Array.isArray(content)) {
       cur ??= open(msg.uuid);
+      const synthetic = isRec(body) && body.model === "<synthetic>";
       content.forEach((b, idx) => {
         if (!isRec(b) || !cur) return;
         const seq = cur.items.length;
         if (b.type === "text" && typeof b.text === "string" && b.text.trim()) {
+          if (synthetic && b.text.trim() === NO_RESPONSE_MARKER) return;
           cur.items.push({ id: `m_${msg.uuid}_${idx}`, seq, type: "message", parts: [{ type: "text", text: b.text }] });
         } else if (b.type === "thinking" && typeof b.thinking === "string" && b.thinking.trim()) {
           cur.items.push({ id: `th_${msg.uuid}_${idx}`, seq, type: "thinking", text: b.thinking });
@@ -623,6 +626,26 @@ export function buildHistory(messages: readonly HistoryMessage[], at: string): B
       }
     }
     if (cur && msg.type !== "system") (cur.ext as Rec)["claude/last_uuid"] = msg.uuid;
+  }
+  for (const turn of turns) {
+    let lastText = -1;
+    for (let i = turn.items.length - 1; i >= 0; i -= 1) {
+      if (turn.items[i]!.type === "message") {
+        lastText = i;
+        break;
+      }
+    }
+    if (lastText < 0 || lastText === turn.items.length - 1) continue;
+    const trailing = turn.items.slice(lastText + 1);
+    // A hidden task notification can start another assistant pass after the
+    // turn's answer was already written (only a synthetic "No response
+    // requested." closes it). Keep that trailing work inside the same turn,
+    // but before the answer so the visible turn still ends on its reply.
+    if (!trailing.every((item) => item.type === "tool" || item.type === "thinking")) continue;
+    turn.items = [...turn.items.slice(0, lastText), ...trailing, turn.items[lastText]!];
+    turn.items.forEach((item, index) => {
+      item.seq = index;
+    });
   }
   return { turns, todos, plan, agentCalls };
 }
