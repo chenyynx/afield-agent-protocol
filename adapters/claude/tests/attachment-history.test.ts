@@ -217,4 +217,86 @@ describe("Claude adapter attachment history", () => {
       { type: "attachment", path: "/dev/shot.png", name: "shot.png", media_type: "image/png", size_bytes: 4 },
     ]);
   });
+
+  it("keeps the assistant answer last and hides the synthetic no-response reply", () => {
+    const at = "2026-12-15T00:00:00.000Z";
+    const messages: HistoryMessage[] = [
+      {
+        type: "user",
+        uuid: "u1",
+        parent_tool_use_id: null,
+        message: { role: "user", content: "do it" },
+      },
+      {
+        type: "assistant",
+        uuid: "a1",
+        parent_tool_use_id: null,
+        message: { role: "assistant", content: [{ type: "text", text: "progress" }] },
+      },
+      {
+        type: "assistant",
+        uuid: "a2",
+        parent_tool_use_id: null,
+        message: {
+          role: "assistant",
+          content: [{ type: "tool_use", id: "t1", name: "Bash", input: { command: "echo hi" } }],
+        },
+      },
+      {
+        type: "assistant",
+        uuid: "a3",
+        parent_tool_use_id: null,
+        message: {
+          role: "assistant",
+          model: "<synthetic>",
+          content: [{ type: "text", text: "No response requested." }],
+        },
+      },
+    ];
+    const built = buildHistory(messages, at);
+    assert.equal(built.turns.length, 1);
+    const items = built.turns[0]!.items;
+    assert.deepEqual(items.map((item) => item.type), ["user", "tool", "message"]);
+    assert.deepEqual(items.map((item) => item.seq), [0, 1, 2]);
+    const last = items[items.length - 1]!;
+    assert.ok(last.type === "message");
+    assert.deepEqual(last.parts, [{ type: "text", text: "progress" }]);
+  });
+
+  it("does not reorder an answer that already follows its tool steps", () => {
+    const at = "2026-12-15T00:00:00.000Z";
+    const messages: HistoryMessage[] = [
+      {
+        type: "user",
+        uuid: "u1",
+        parent_tool_use_id: null,
+        message: { role: "user", content: "do it" },
+      },
+      {
+        type: "assistant",
+        uuid: "a1",
+        parent_tool_use_id: null,
+        message: { role: "assistant", content: [{ type: "text", text: "checking" }] },
+      },
+      {
+        type: "assistant",
+        uuid: "a2",
+        parent_tool_use_id: null,
+        message: {
+          role: "assistant",
+          content: [{ type: "tool_use", id: "t1", name: "Bash", input: { command: "echo hi" } }],
+        },
+      },
+      {
+        type: "assistant",
+        uuid: "a3",
+        parent_tool_use_id: null,
+        message: { role: "assistant", content: [{ type: "text", text: "done" }] },
+      },
+    ];
+    const built = buildHistory(messages, at);
+    const items = built.turns[0]!.items;
+    assert.deepEqual(items.map((item) => item.type), ["user", "message", "tool", "message"]);
+    assert.deepEqual(items.map((item) => item.seq), [0, 1, 2, 3]);
+  });
 });
