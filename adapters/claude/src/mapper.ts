@@ -1,5 +1,5 @@
 import { readFile } from "node:fs/promises";
-import { extname } from "node:path";
+import { basename, extname } from "node:path";
 
 import {
   cap,
@@ -300,10 +300,19 @@ const IMAGE_TYPES: Record<string, string> = {
   ".webp": "image/webp",
 };
 
+const ATTACHED_FILES_HEADER = "Attached files:\n";
+
+function attachmentNoteLine(attachment: { path: string; name?: string; media_type?: string; size_bytes?: number }): string {
+  const media = attachment.media_type && attachment.media_type.length > 0 ? attachment.media_type : "application/octet-stream";
+  const name = attachment.name && attachment.name.length > 0 ? attachment.name : basename(attachment.path);
+  return `- ${name}: ${attachment.path} (${media}, ${attachment.size_bytes ?? 0} bytes)`;
+}
+
 /** AAP parts → Messages API user content. Images are inlined (the only place base64 exists); other files are @-mentioned. */
 export async function partsToClaudeContent(parts: readonly ContentPart[], command?: CommandInvocation): Promise<unknown[]> {
   const blocks: unknown[] = [];
   const text: string[] = [];
+  const imageNotes: string[] = [];
   if (command) text.push(formatSlashCommandLine(command));
   for (const part of parts) {
     if (part.type === "text") text.push(part.text);
@@ -315,12 +324,25 @@ export async function partsToClaudeContent(parts: readonly ContentPart[], comman
     } else {
       const media = part.media_type ?? IMAGE_TYPES[extname(part.path).toLowerCase()];
       if (media && media.startsWith("image/")) {
-        const data = (await readFile(part.path)).toString("base64");
-        blocks.push({ type: "image", source: { type: "base64", media_type: media, data } });
+        const bytes = await readFile(part.path);
+        blocks.push({ type: "image", source: { type: "base64", media_type: media, data: bytes.toString("base64") } });
+        // The transcript stores only the image bytes, not the host path. Keep the
+        // path in a deterministic note so history can restore the same
+        // `attachment` parts the live timeline item already carries.
+        imageNotes.push(attachmentNoteLine({
+          path: part.path,
+          name: part.name,
+          media_type: media,
+          size_bytes: part.size_bytes ?? bytes.length,
+        }));
       } else text.push(`@${part.path}`);
     }
   }
-  const joined = text.join("\n").trim();
+  let joined = text.join("\n").trim();
+  if (imageNotes.length > 0) {
+    const notes = `${ATTACHED_FILES_HEADER}${imageNotes.join("\n")}`;
+    joined = joined ? `${joined}\n\n${notes}` : notes;
+  }
   if (joined || blocks.length === 0) blocks.push({ type: "text", text: joined });
   return blocks;
 }
@@ -347,6 +369,55 @@ export function localCommandOutputText(content: unknown): string | null {
   return raw.trim();
 }
 
+function parseAttachmentNoteLine(line: string): Extract<ContentPart, { type: "attachment" }> | null {
+  if (!line.startsWith("- ")) return null;
+  const match = /^(.*)\s+\(([^()]+),\s*(\d+)\s+bytes\)$/u.exec(line.slice(2));
+  if (!match) return null;
+  const head = match[1]!;
+  const sep = head.indexOf(": ");
+  if (sep <= 0) return null;
+  const name = head.slice(0, sep).trim();
+  const attachmentPath = head.slice(sep + 2).trim();
+  const sizeBytes = Number(match[3]);
+  if (!name || !attachmentPath || !Number.isSafeInteger(sizeBytes) || sizeBytes < 0) return null;
+  return {
+    type: "attachment",
+    path: attachmentPath,
+    name,
+    media_type: match[2]!.trim(),
+    size_bytes: sizeBytes,
+  };
+}
+
+function splitAttachmentNotes(raw: string): {
+  text: string;
+  attachments: Array<Extract<ContentPart, { type: "attachment" }>>;
+} {
+  let prefix = "";
+  let block: string;
+  if (raw.startsWith(ATTACHED_FILES_HEADER)) {
+    block = raw.slice(ATTACHED_FILES_HEADER.length);
+  } else {
+    const marker = `\n\n${ATTACHED_FILES_HEADER}`;
+    const index = raw.lastIndexOf(marker);
+    if (index < 0) return { text: raw, attachments: [] };
+    prefix = raw.slice(0, index);
+    block = raw.slice(index + marker.length);
+  }
+  const lines = block
+    .split(/\r?\n/u)
+    .map((line) => line.trimEnd())
+    .filter((line) => line.length > 0);
+  if (lines.length === 0) return { text: raw, attachments: [] };
+  const attachments: Array<Extract<ContentPart, { type: "attachment" }>> = [];
+  for (const line of lines) {
+    const parsed = parseAttachmentNoteLine(line);
+    if (!parsed) return { text: raw, attachments: [] };
+    attachments.push(parsed);
+  }
+  return { text: prefix.trim(), attachments };
+}
+
 /** What a stored user message shows as: `null` for bookkeeping entries the CLI wrote on the user's behalf. */
 export function userTextToParts(content: unknown): ContentPart[] | null {
   const texts: string[] = [];
@@ -361,15 +432,20 @@ export function userTextToParts(content: unknown): ContentPart[] | null {
   }
   const visible = texts.filter((t) => !HIDDEN_USER_RE.test(t));
   let text = visible.join("\n").trim();
+  const parsedNotes = splitAttachmentNotes(text);
+  text = parsedNotes.text;
   const cmd = COMMAND_NAME_RE.exec(text);
   if (cmd) {
     const args = COMMAND_ARGS_RE.exec(text)?.[1]?.trim();
     text = `${cmd[1]!.trim()}${args ? ` ${args}` : ""}`;
   }
-  if (!text && images === 0) return null;
+  if (!text && images === 0 && parsedNotes.attachments.length === 0) return null;
   const parts: ContentPart[] = [];
   if (text) parts.push({ type: "text", text });
-  for (let i = 0; i < images; i += 1) parts.push({ type: "text", text: "[image]" });
+  for (const attachment of parsedNotes.attachments) parts.push(attachment);
+  const attachedImages = parsedNotes.attachments.filter((attachment) => attachment.media_type?.startsWith("image/")).length;
+  const remainingImages = Math.max(0, images - attachedImages);
+  for (let i = 0; i < remainingImages; i += 1) parts.push({ type: "text", text: "[image]" });
   return parts;
 }
 
