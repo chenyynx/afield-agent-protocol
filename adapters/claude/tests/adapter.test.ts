@@ -919,11 +919,8 @@ describe('ClaudeAgentAdapter — turn completion status & delayed result fallbac
     await addDisk(h, { id: 's-local-cmd', cwd: h.cwd, messages: [] });
     const reloaded = await snapshot(h, 's-local-cmd');
     assert.equal(reloaded.turns.length, 1);
-    assert.equal(reloaded.turns[0]?.items.length, 2);
-    assert.deepEqual(reloaded.turns[0]?.items[0]?.type === 'user' ? reloaded.turns[0]?.items[0]?.parts : [], [
-      { type: 'text', text: '/effort low' },
-    ]);
-    assert.deepEqual(reloaded.turns[0]?.items[1]?.type === 'message' ? reloaded.turns[0]?.items[1]?.parts : [], [
+    assert.equal(reloaded.turns[0]?.items.length, 1);
+    assert.deepEqual(reloaded.turns[0]?.items[0]?.type === 'message' ? reloaded.turns[0]?.items[0]?.parts : [], [
       { type: 'text', text: 'Set effort level to low (this session only)' },
     ]);
   });
