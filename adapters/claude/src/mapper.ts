@@ -16,6 +16,8 @@ import {
 import { formatSlashCommandLine } from "@afield/aap/adapters";
 import type { ModelInfo } from "@anthropic-ai/claude-agent-sdk";
 
+import { toolLineStat } from "./diff-stats.js";
+
 type ModeTone = "accent" | "warning" | "danger";
 
 export const CLAUDE_MODES: ReadonlyArray<{ value: string; label: string; description: string; tone?: ModeTone }> = [
@@ -253,6 +255,7 @@ export function buildToolItem(
   name: string,
   input: unknown,
   status: ToolItem["status"],
+  ext?: Record<string, unknown>,
 ): ToolItem {
   const locations = toolLocations(input);
   const diffs = toolDiffs(name, input);
@@ -266,7 +269,7 @@ export function buildToolItem(
     ...(input !== undefined ? { input } : {}),
     ...(locations ? { locations } : {}),
     ...(diffs ? { diffs } : {}),
-    ext: { "claude/tool": name },
+    ext: { "claude/tool": name, ...(ext ?? {}) },
   };
 }
 
@@ -278,6 +281,40 @@ export function toolResultText(content: unknown): string {
     .map((b) => (isRec(b) && b.type === "text" && typeof b.text === "string" ? b.text : isRec(b) && b.type === "image" ? "[image]" : ""))
     .filter(Boolean)
     .join("\n");
+}
+
+const EDIT_TOOL_NAMES: ReadonlySet<string> = new Set(["Edit", "MultiEdit", "Write", "NotebookEdit"]);
+
+/**
+ * Applies a structured tool result (the SDK's `tool_use_result`, or the transcript's `toolUseResult`) to a tool
+ * item. Text-only tools keep the string output; a question keeps the answers it was given and a file edit keeps
+ * its patch metadata, so a client can render the answered card and the turn's line counts after a reload.
+ */
+export function applyToolResult(item: ToolItem, result: unknown, text: string, ok: boolean): ToolItem {
+  const next: ToolItem = { ...item, status: ok ? "completed" : "failed" };
+  if (text) next.output = text;
+  if (!isRec(result)) return next;
+  const name = typeof item.ext?.["claude/tool"] === "string" ? (item.ext["claude/tool"] as string) : undefined;
+  if (name === "AskUserQuestion" && isRec(result.answers)) {
+    next.output = {
+      ...(Array.isArray(result.questions) ? { questions: result.questions } : {}),
+      answers: result.answers,
+      ...(text ? { text } : {}),
+    };
+    return next;
+  }
+  if (!name || !EDIT_TOOL_NAMES.has(name)) return next;
+  const ext: Record<string, unknown> = { ...(next.ext ?? {}) };
+  if (Array.isArray(result.structuredPatch)) ext["claude/structured_patch"] = result.structuredPatch;
+  if (typeof result.type === "string" && result.type) ext["claude/file_write_kind"] = result.type;
+  if (typeof result.filePath === "string" && result.filePath && typeof result.oldString === "string") {
+    // A Write that updated a file answers with the text it replaced; the input only carries the new content.
+    next.diffs = (next.diffs ?? []).map((d) => (d.path === result.filePath && d.old_text === undefined ? { ...d, old_text: result.oldString as string } : d));
+  }
+  const stat = toolLineStat(name, next.input, result, ok);
+  if (stat) ext["afield/line_stat"] = stat;
+  next.ext = ext;
+  return next;
 }
 
 export function todosToEntries(input: unknown): ChecklistEntry[] {
@@ -509,6 +546,10 @@ export interface HistoryMessage {
   compact?: boolean;
   /** Harness-inserted user record (skill launch, local command caveat): not a visible prompt. */
   isMeta?: boolean;
+  /** When Claude recorded the message; a reloaded turn keeps its real start and end instead of one invented instant. */
+  timestamp?: string;
+  /** The transcript's structured tool output (`toolUseResult`) for a `tool_result` record. */
+  toolUseResult?: unknown;
 }
 
 export interface BuiltHistory {
@@ -520,6 +561,39 @@ export interface BuiltHistory {
 }
 
 /** Rebuilds turns from a stored transcript. A turn starts at each real user prompt and takes that message's uuid as its id. */
+/** Claude Code records a stopped turn as a record of its own; it is not a prompt and must not open a turn. */
+const INTERRUPT_MARKER_RE = /^\[Request interrupted by user(?: for tool use)?\]$/u;
+
+function contentTexts(content: unknown): string[] {
+  if (typeof content === "string") return [content];
+  if (!Array.isArray(content)) return [];
+  return content.flatMap((b) => (isRec(b) && b.type === "text" && typeof b.text === "string" ? [b.text] : []));
+}
+
+function isInterruptRecord(content: unknown): boolean {
+  return contentTexts(content).some((t) => INTERRUPT_MARKER_RE.test(t.trim()));
+}
+
+function instant(value: unknown): string | undefined {
+  return typeof value === "string" && value.length > 0 && !Number.isNaN(Date.parse(value)) ? value : undefined;
+}
+
+/**
+ * Namespaced ext keys a client orders an assistant message's blocks by. `content_block_index` is the block's
+ * absolute position in the message the model was given; it is only declared with `content_block_index_source:
+ * "message"` when that position is known, so a client never has to guess.
+ */
+export function blockOrderExt(nativeMessageId: string | undefined, blockIndex: number | undefined): Record<string, unknown> {
+  const ext: Record<string, unknown> = {};
+  if (nativeMessageId) ext["afield/native_message_id"] = nativeMessageId;
+  if (blockIndex !== undefined) {
+    ext["afield/content_block_index"] = blockIndex;
+    ext["afield/content_block_index_source"] = "message";
+  }
+  return ext;
+}
+
+/** Rebuilds turns from a stored transcript. A turn starts at each real user prompt and takes that message's uuid as its id. */
 export function buildHistory(messages: readonly HistoryMessage[], at: string): BuiltHistory {
   const turns: Turn[] = [];
   const tools = new Map<string, ToolItem>();
@@ -527,14 +601,30 @@ export function buildHistory(messages: readonly HistoryMessage[], at: string): B
   let todos: ChecklistEntry[] | null = null;
   let plan: string | null = null;
   let cur: Turn | null = null;
+  const startedAt = new Map<string, string>();
+  const endedAt = new Map<string, string>();
+  const interrupted = new Set<string>();
 
-  const open = (id: string, userUuid?: string): Turn => {
+  // A transcript may split one assistant message across several records; only a record carrying the message's whole
+  // content array can declare absolute block indexes, so count the records per native message id first.
+  const recordsPerMessage = new Map<string, number>();
+  for (const msg of messages) {
+    if (msg.type !== "assistant" || msg.parent_tool_use_id) continue;
+    const body = isRec(msg.message) ? msg.message : {};
+    if (typeof body.id !== "string" || !body.id) continue;
+    recordsPerMessage.set(body.id, (recordsPerMessage.get(body.id) ?? 0) + 1);
+  }
+
+  const open = (id: string, userUuid?: string, timestamp?: string): Turn => {
+    const started = timestamp ?? at;
+    startedAt.set(id, started);
+    endedAt.set(id, started);
     const turn: Turn = {
       id,
       seq: turns.length + 1,
       status: "completed",
-      started_at: at,
-      ended_at: at,
+      started_at: started,
+      ended_at: started,
       checkpoint: { files_restorable: Boolean(userUuid) },
       items: [],
       ext: { "claude/last_uuid": id, ...(userUuid ? { "claude/user_uuid": userUuid } : {}) },
@@ -545,23 +635,33 @@ export function buildHistory(messages: readonly HistoryMessage[], at: string): B
 
   for (const msg of messages) {
     if (msg.parent_tool_use_id) continue;
+    const timestamp = instant(msg.timestamp);
+    if (cur && timestamp) endedAt.set(cur.id, timestamp);
     const body = isRec(msg.message) ? msg.message : {};
     const content = body.content;
     if (msg.type === "user") {
+      if (isInterruptRecord(content)) {
+        // A stop ends the turn it interrupted; it neither opens a turn nor becomes a prompt.
+        if (cur) interrupted.add(cur.id);
+        continue;
+      }
       if (Array.isArray(content)) {
         for (const b of content) {
           if (!isRec(b) || b.type !== "tool_result" || typeof b.tool_use_id !== "string") continue;
           const tool = tools.get(b.tool_use_id);
           if (!tool) continue;
-          tool.status = b.is_error === true ? "failed" : "completed";
-          const out = toolResultText(b.content);
-          if (out) tool.output = out;
+          const updated = applyToolResult(tool, msg.toolUseResult, toolResultText(b.content), b.is_error !== true);
+          tools.set(b.tool_use_id, updated);
+          if (cur) {
+            const at = cur.items.findIndex((item) => item.id === updated.id);
+            if (at >= 0) cur.items[at] = updated;
+          }
         }
       }
       const hasToolResult = Array.isArray(content) && content.some((b) => isRec(b) && b.type === "tool_result");
       if (msg.compact) {
         // The summary Claude wrote for the compacted part: a notice on the timeline, not a prompt from the user.
-        cur = open(msg.uuid);
+        cur = open(msg.uuid, undefined, timestamp);
         const summary = compactSummaryText(content);
         cur.items.push({
           id: `cmp_${msg.uuid}`,
@@ -576,7 +676,7 @@ export function buildHistory(messages: readonly HistoryMessage[], at: string): B
         if (msg.isMeta !== true || sources.length > 0) {
           const parts = hasToolResult ? null : userTextToParts(content);
           if (parts) {
-            cur = open(msg.uuid, msg.uuid);
+            cur = open(msg.uuid, msg.uuid, timestamp);
             cur.items.push({ id: `u_${msg.uuid}`, seq: 0, type: "user", parts });
           } else if (!hasToolResult && cur) {
             // The source path for an image input arrives as a separate
@@ -603,20 +703,30 @@ export function buildHistory(messages: readonly HistoryMessage[], at: string): B
         }
       }
     } else if (msg.type === "assistant" && Array.isArray(content)) {
-      cur ??= open(msg.uuid);
+      cur ??= open(msg.uuid, undefined, timestamp);
       const synthetic = isRec(body) && body.model === "<synthetic>";
+      const nativeId = typeof body.id === "string" && body.id ? body.id : undefined;
+      // One record for the message: its array positions are the block indexes Claude assembled.
+      const whole = nativeId !== undefined && recordsPerMessage.get(nativeId) === 1;
+      const idBase = whole ? nativeId! : msg.uuid;
+      let toolOrdinal = 0;
       content.forEach((b, idx) => {
         if (!isRec(b) || !cur) return;
         const seq = cur.items.length;
+        const orderExt = blockOrderExt(nativeId, whole ? idx : undefined);
         if (b.type === "text" && typeof b.text === "string" && b.text.trim()) {
           if (synthetic && b.text.trim() === NO_RESPONSE_MARKER) return;
-          cur.items.push({ id: `m_${msg.uuid}_${idx}`, seq, type: "message", parts: [{ type: "text", text: b.text }] });
+          cur.items.push({ id: `m_${idBase}_${idx}`, seq, type: "message", parts: [{ type: "text", text: b.text }], ext: orderExt });
         } else if (b.type === "thinking" && typeof b.thinking === "string" && b.thinking.trim()) {
-          cur.items.push({ id: `th_${msg.uuid}_${idx}`, seq, type: "thinking", text: b.thinking });
+          cur.items.push({ id: `th_${idBase}_${idx}`, seq, type: "thinking", text: b.thinking, ext: orderExt });
         } else if (b.type === "redacted_thinking") {
-          cur.items.push({ id: `th_${msg.uuid}_${idx}`, seq, type: "thinking", text: "", redacted: true });
+          cur.items.push({ id: `th_${idBase}_${idx}`, seq, type: "thinking", text: "", redacted: true, ext: orderExt });
         } else if (b.type === "tool_use" && typeof b.id === "string" && typeof b.name === "string") {
-          const item = buildToolItem(b.id, seq, b.name, b.input, "failed");
+          const item = buildToolItem(b.id, seq, b.name, b.input, "failed", {
+            ...orderExt,
+            ...(whole ? { "afield/block_index": toolOrdinal } : {}),
+          });
+          if (whole) toolOrdinal += 1;
           tools.set(b.id, item);
           cur.items.push(item);
           if (b.name === "TodoWrite") todos = todosToEntries(b.input);
@@ -634,11 +744,19 @@ export function buildHistory(messages: readonly HistoryMessage[], at: string): B
     } else if (msg.type === "system" && msg.subtype === "local_command") {
       const text = localCommandOutputText(content);
       if (text && !isContextUsageReport(text)) {
-        cur ??= open(msg.uuid);
+        cur ??= open(msg.uuid, undefined, timestamp);
         cur.items.push({ id: `m_${msg.uuid}`, seq: cur.items.length, type: "message", parts: [{ type: "text", text }] });
       }
     }
     if (cur && msg.type !== "system") (cur.ext as Rec)["claude/last_uuid"] = msg.uuid;
+  }
+  for (const turn of turns) {
+    turn.started_at = startedAt.get(turn.id) ?? turn.started_at;
+    turn.ended_at = endedAt.get(turn.id) ?? turn.started_at;
+    if (interrupted.has(turn.id)) {
+      turn.status = "interrupted";
+      turn.ext = { ...(turn.ext ?? {}), "claude/interrupted": true };
+    }
   }
   for (const turn of turns) {
     let lastText = -1;
