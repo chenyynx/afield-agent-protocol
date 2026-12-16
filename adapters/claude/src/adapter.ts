@@ -17,6 +17,7 @@ import {
   type Command,
   type CommandInvocation,
   type ContentPart,
+  type ContextUsage,
   type CreateSessionRequest,
   type CreateSessionResponse,
   type FormField,
@@ -77,6 +78,7 @@ import {
   buildPreSessionSelections,
   buildToolItem,
   compactSummaryText,
+  isContextUsageReport,
   isRec,
   partsToClaudeContent,
   todosToEntries,
@@ -394,6 +396,62 @@ function isMode(value: unknown): value is PermissionMode {
 }
 
 /** First-party AAP adapter for Claude Code, driven through the Claude Agent SDK (no ACP in between). */
+function contextUsageFromSdk(
+  raw: Awaited<ReturnType<Query["getContextUsage"]>>,
+  detail: "summary" | "full",
+): ContextUsage {
+  const n = (v: unknown): number | undefined =>
+    typeof v === "number" && Number.isFinite(v) && v >= 0 ? Math.round(v) : undefined;
+  const token = (v: unknown): number => n(v) ?? 0;
+  const total = token(raw.totalTokens);
+  const max = n(raw.maxTokens);
+  const percentage =
+    typeof raw.percentage === "number" && Number.isFinite(raw.percentage) ? raw.percentage : undefined;
+  const categories = Array.isArray(raw.categories) ? raw.categories : [];
+  const mcpTools = Array.isArray(raw.mcpTools) ? raw.mcpTools : [];
+  const memoryFiles = Array.isArray(raw.memoryFiles) ? raw.memoryFiles : [];
+  const agents = Array.isArray(raw.agents) ? raw.agents : [];
+  const skills = raw.skills && Array.isArray(raw.skills.skillFrontmatter) ? raw.skills.skillFrontmatter : [];
+  return {
+    detail,
+    ...(typeof raw.model === "string" && raw.model ? { model: raw.model } : {}),
+    total_tokens: total,
+    ...(max !== undefined && max > 0 ? { max_tokens: max } : {}),
+    ...(percentage !== undefined ? { percentage } : {}),
+    source: "runtime",
+    measured_at: new Date().toISOString(),
+    categories: categories.map((c) => ({
+      ...(typeof c.id === "string" ? { id: c.id } : {}),
+      name: typeof c.name === "string" ? c.name : "Used",
+      tokens: token(c.tokens),
+      ...(c.kind === "used" || c.kind === "free" || c.kind === "buffer" || c.kind === "deferred"
+        ? { kind: c.kind }
+        : {}),
+    })),
+    mcp_tools: mcpTools.map((t) => ({
+      name: typeof t.name === "string" ? t.name : "",
+      server_name: typeof t.serverName === "string" ? t.serverName : "",
+      tokens: token(t.tokens),
+    })),
+    memory_files: memoryFiles.map((f) => ({
+      path: typeof f.path === "string" ? f.path : "",
+      ...(typeof f.type === "string" ? { type: f.type } : {}),
+      tokens: token(f.tokens),
+    })),
+    agents: agents.map((a) => ({
+      agent_type: typeof a.agentType === "string" ? a.agentType : "",
+      ...(typeof a.source === "string" ? { source: a.source } : {}),
+      tokens: token(a.tokens),
+    })),
+    skills: skills.map((s) => ({
+      name: typeof s.name === "string" ? s.name : "",
+      ...(typeof s.source === "string" ? { source: s.source } : {}),
+      ...(typeof s.pluginName === "string" ? { plugin_name: s.pluginName } : {}),
+      tokens: token(s.tokens),
+    })),
+  };
+}
+
 export class ClaudeAgentAdapter implements AapHandler {
   readonly engine = new AapSessionEngine();
   protected readonly agentId: string;
@@ -1317,6 +1375,45 @@ export class ClaudeAgentAdapter implements AapHandler {
       ...(params.include_commands !== undefined ? { includeCommands: params.include_commands } : {}),
       ...(params.slot_kinds !== undefined ? { slotKinds: params.slot_kinds } : {}),
     });
+  }
+
+  async getContextUsage(
+    params: { session_id: ID; detail?: "summary" | "full" },
+    _ctx: CallOptions,
+  ): Promise<ContextUsage> {
+    const st = this.state(params.session_id);
+    await this.ensureHydrated(st);
+    const detail = params.detail ?? "full";
+    const live = st.live;
+    if (live && typeof live.q.getContextUsage === "function") {
+      try {
+        const raw = await live.q.getContextUsage({ detail });
+        return contextUsageFromSdk(raw, detail);
+      } catch {
+        // Older CLI builds or a closing process: fall back to the stored summary below.
+      }
+    }
+    const current = this.engine.getSession(st.id);
+    const used = current.usage?.context_used_tokens;
+    const limit = current.usage?.context_limit_tokens;
+    if (used === undefined && limit === undefined) {
+      throw new AapError("internal", "No live Claude process is available to measure context usage", {
+        retryable: true,
+      });
+    }
+    const model = current.selections.find((s) => s.id === "model")?.value;
+    return {
+      detail: "summary",
+      ...(typeof model === "string" ? { model } : {}),
+      total_tokens: used ?? 0,
+      ...(limit !== undefined && limit > 0 ? { max_tokens: limit } : {}),
+      source: "runtime.cache",
+      categories: [],
+      mcp_tools: [],
+      memory_files: [],
+      agents: [],
+      skills: [],
+    };
   }
 
   async getTimeline(
@@ -2592,7 +2689,7 @@ export class ClaudeAgentAdapter implements AapHandler {
         return;
       case "local_command_output": {
         const text = typeof m.content === "string" ? m.content : "";
-        if (!text.trim()) return;
+        if (!text.trim() || isContextUsageReport(text)) return;
         const target = this.target(st, null);
         this.upsert(st, target, {
           id: `m_${typeof m.uuid === "string" ? m.uuid : randomUUID()}`,

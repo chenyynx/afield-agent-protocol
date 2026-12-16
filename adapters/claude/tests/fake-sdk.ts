@@ -145,8 +145,24 @@ export class FakeQuery {
     this.calls.push(`stopTask:${taskId}`);
   }
 
-  async getContextUsage(): Promise<{ totalTokens: number; maxTokens: number }> {
-    return { totalTokens: 1234, maxTokens: 200000 };
+  contextUsage?: (detail: 'summary' | 'full') => Msg;
+
+  async getContextUsage(opts?: { detail?: 'summary' | 'full' }): Promise<Msg> {
+    const detail = opts?.detail ?? 'full';
+    this.calls.push(`getContextUsage:${detail}`);
+    if (this.contextUsage) return this.contextUsage(detail);
+    return {
+      detail,
+      model: 'smart',
+      totalTokens: 1234,
+      maxTokens: 200000,
+      percentage: 0.6,
+      categories: [],
+      mcpTools: [],
+      memoryFiles: [],
+      agents: [],
+      skills: { totalSkills: 0, includedSkills: 0, tokens: 0, skillFrontmatter: [] },
+    };
   }
 
   close(): void {
