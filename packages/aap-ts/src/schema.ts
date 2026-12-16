@@ -245,6 +245,59 @@ export const UsageSummarySchema = z.object({
 });
 export type UsageSummary = z.infer<typeof UsageSummarySchema>;
 
+export const ContextUsageCategorySchema = z.object({
+  id: z.string().optional(),
+  name: z.string(),
+  tokens: z.number().int().nonnegative(),
+  kind: z.enum(["used", "free", "buffer", "deferred"]).optional(),
+});
+export type ContextUsageCategory = z.infer<typeof ContextUsageCategorySchema>;
+
+export const ContextUsageMcpToolSchema = z.object({
+  name: z.string(),
+  server_name: z.string(),
+  tokens: z.number().int().nonnegative(),
+});
+export type ContextUsageMcpTool = z.infer<typeof ContextUsageMcpToolSchema>;
+
+export const ContextUsageMemoryFileSchema = z.object({
+  path: z.string(),
+  type: z.string().optional(),
+  tokens: z.number().int().nonnegative(),
+});
+export type ContextUsageMemoryFile = z.infer<typeof ContextUsageMemoryFileSchema>;
+
+export const ContextUsageAgentSchema = z.object({
+  agent_type: z.string(),
+  source: z.string().optional(),
+  tokens: z.number().int().nonnegative(),
+});
+export type ContextUsageAgent = z.infer<typeof ContextUsageAgentSchema>;
+
+export const ContextUsageSkillSchema = z.object({
+  name: z.string(),
+  source: z.string().optional(),
+  plugin_name: z.string().optional(),
+  tokens: z.number().int().nonnegative(),
+});
+export type ContextUsageSkill = z.infer<typeof ContextUsageSkillSchema>;
+
+export const ContextUsageSchema = z.object({
+  detail: z.enum(["summary", "full", "estimate"]).optional(),
+  model: z.string().optional(),
+  total_tokens: z.number().int().nonnegative(),
+  max_tokens: z.number().int().positive().optional(),
+  percentage: z.number().optional(),
+  source: z.string().optional(),
+  measured_at: InstantSchema.optional(),
+  categories: z.array(ContextUsageCategorySchema).optional(),
+  mcp_tools: z.array(ContextUsageMcpToolSchema).optional(),
+  memory_files: z.array(ContextUsageMemoryFileSchema).optional(),
+  agents: z.array(ContextUsageAgentSchema).optional(),
+  skills: z.array(ContextUsageSkillSchema).optional(),
+});
+export type ContextUsage = z.infer<typeof ContextUsageSchema>;
+
 export const AgentRefSchema = z.object({
   id: z.string().min(1),
   title: z.string().optional(),

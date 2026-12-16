@@ -216,7 +216,26 @@ interface TimelineSlice {
 | `"notice"` | `kind: "compaction" \| "info" \| "warning" \| string`, `title`, `detail?` | 上下文自动压缩提示或会话级系统通知 |
 | `"custom:<name>"` | `title: string`, `data: unknown` | 带命名空间前缀的扩展结构化条目 |
 
-### 4.4 内容块（`ContentPart`）与宿主文件路径机制
+### 4.4 上下文用量（`ContextUsage`）
+
+`sessions.get_context_usage` 按需返回 Runtime 当前的上下文窗口用量。`detail: "summary"` 是低成本的总体读数（供圆环与自动刷新使用）；`detail: "full"` 允许 Runtime 执行逐分类统计（供用量面板打开时使用），默认值为 `"full"`。无法逐分类统计的 Runtime 仍可返回总体字段与空数组；存储会话没有活跃进程时，适配器返回上次已知的总体读数（`source: "runtime.cache"`）。
+
+| 字段 | 类型 | 必填 | 说明 |
+| --- | --- | --- | --- |
+| `detail` | `"summary" \| "full" \| "estimate"` | 否 | 本次读数的粒度 |
+| `model` | `string` | 否 | 计算用量时的模型或选择项 ID |
+| `total_tokens` | `integer` | 是 | 已使用的上下文 token 数 |
+| `max_tokens` | `integer` | 否 | 当前上下文窗口上限（正整数） |
+| `percentage` | `number` | 否 | Runtime 报告的使用百分比 |
+| `source` | `string` | 否 | 读数来源，如 `"runtime"`、`"runtime.cache"` |
+| `measured_at` | `Instant` | 否 | 测量时间 |
+| `categories` | `{ id?, name, tokens, kind? }[]` | 否 | 分类明细；`kind` 为 `"used" \| "free" \| "buffer" \| "deferred"` |
+| `mcp_tools` | `{ name, server_name, tokens }[]` | 否 | 已加载 MCP 工具及其上下文占用 |
+| `memory_files` | `{ path, type?, tokens }[]` | 否 | 记忆文件占用明细 |
+| `agents` | `{ agent_type, source?, tokens }[]` | 否 | 自定义 Agent 占用明细 |
+| `skills` | `{ name, source?, plugin_name?, tokens }[]` | 否 | Skill 占用明细 |
+
+### 4.5 内容块（`ContentPart`）与宿主文件路径机制
 
 为使实时控制流与状态快照的体积与媒体文件大小解耦，`ContentPart` 对代码引用与二进制附件统一采用**宿主文件系统路径（`path`）引用机制**：
 
@@ -334,7 +353,7 @@ interface TimelineSlice {
 
 ## 9. 标准方法总表与流事件定义
 
-### 9.1 方法总表（28 个标准方法）
+### 9.1 方法总表（29 个标准方法）
 
 | 方法名 | 形状 | 只读 | 幂等 | 请求参数 | 返回或流事件类型 |
 | --- | --- | --- | --- | --- | --- |
@@ -352,6 +371,7 @@ interface TimelineSlice {
 | `sessions.rewind` | Unary | 否 | 否 | `{ session_id, after_turn_id: ID \| null, mode? }` | `{ epoch: string }` |
 | `sessions.run_action` | Unary | 否 | 否 | `{ session_id, action_id, input? }` | `{ session?, created_session?, deleted?, notice? }` |
 | `sessions.get_snapshot` | Unary | 是 | 是 | `{ session_id, max_turns?, include_commands?, slot_kinds?: SlotKind[] }` | `Snapshot` |
+| `sessions.get_context_usage` | Unary | 是 | 是 | `{ session_id, detail?: "summary" \| "full" }` | `ContextUsage` |
 | `sessions.get_timeline` | Unary | 是 | 是 | `{ session_id, slot_id?, epoch?, before_turn_seq?, max_turns }` | `TimelineSlice` |
 | `sessions.watch` | Stream | 是 | 是 | `{ session_id, max_turns?, include_commands?, slot_kinds?: SlotKind[] }` | `WatchEvent` |
 | `sessions.send` | Unary | 否 | 是（凭 `client_msg_id`） | `{ session_id, slot_id?, client_msg_id, parts, command?, delivery? }` | `SendResult` |

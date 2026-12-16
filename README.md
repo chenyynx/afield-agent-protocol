@@ -180,7 +180,7 @@ npm --prefix examples/meshcall run start
 
 | 模块 | 状态 | 说明 |
 | --- | --- | --- |
-| `spec/v0.1` 规范与 JSON Schema | 已完成 | 28 个方法，支持按需读取命令和订阅槽位摘要，清单步骤可标记为失败（`failed`） |
+| `spec/v0.1` 规范与 JSON Schema | 已完成 | 29 个方法，支持按需读取命令、上下文用量和订阅槽位摘要，清单步骤可标记为失败（`failed`） |
 | `@afield/aap` | 已完成 | 运行时校验、`applyWatchEvent` / `mergeTimelineSlice` 等归约函数、`AapSessionEngine` |
 | `stdio` / `WebSocket` / `HTTP + SSE` 传输 | 已完成 | 多路复用帧、慢消费者时按实体合并待发帧、WebSocket ping 与 SSE 心跳 |
 | MeshCall 绑定 | 已完成 | 通过 `MESHCALL_STRICT=1` 检查，支持按实例路由、错误码往返和 `Noise_IK` 加密 |

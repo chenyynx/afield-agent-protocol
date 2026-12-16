@@ -358,6 +358,135 @@ describe('ClaudeAgentAdapter — compaction', () => {
     assert.equal(snap.session.usage?.context_used_tokens, 42510);
     assert.equal(snap.session.usage?.context_limit_tokens, 200000);
     assert.equal(snap.session.selections.find((s) => s.id === 'model')?.value, 'smart');
+
+    const cached = await h.adapter.getContextUsage({ session_id: 's-ctx', detail: 'full' }, ctx);
+    assert.equal(cached.detail, 'summary');
+    assert.equal(cached.total_tokens, 42510);
+    assert.equal(cached.max_tokens, 200000);
+    assert.equal(cached.model, 'smart');
+    assert.equal(cached.source, 'runtime.cache');
+    assert.deepEqual(cached.categories, []);
+    assert.ok(
+      h.fake.queries.every((q) => !q.calls.includes('getContextUsage:full')),
+      'stored session fallback performs no live full context query',
+    );
+  });
+
+  it('reports the runtime context-window breakdown for summary and full requests', async () => {
+    const h = await setup();
+    h.fake.handler = async (q, user) => {
+      q.contextUsage = (detail) => ({
+        detail,
+        model: 'claude-sonnet-5-5',
+        totalTokens: 58000,
+        maxTokens: 200000,
+        rawMaxTokens: 200000,
+        percentage: 29,
+        categories: [
+          { id: 'system_prompt', name: 'System prompt', tokens: 1500, color: '#000', kind: 'used' },
+          { id: 'free_space', name: 'Free space', tokens: 142000, color: '#fff', kind: 'free' },
+        ],
+        gridRows: [],
+        memoryFiles: [{ path: '/tmp/CLAUDE.md', type: 'Project', tokens: 320 }],
+        mcpTools: [{ name: 'mcp__linear__create_issue', serverName: 'linear', tokens: 900, isLoaded: true }],
+        agents: [{ agentType: 'reviewer', source: 'projectSettings', tokens: 120 }],
+        skills: {
+          totalSkills: 1,
+          includedSkills: 1,
+          tokens: 140,
+          skillFrontmatter: [{ name: 'commit', source: 'userSettings', pluginName: 'core', tokens: 140 }],
+        },
+        isAutoCompactEnabled: true,
+        apiUsage: null,
+      });
+      q.reply(user, 'done');
+    };
+    const { session } = await h.adapter.createSession(
+      { cwd: h.cwd, initial_send: { client_msg_id: 'c-ctx', parts: text('hello') } },
+      ctx,
+    );
+    await idle(h, session.id);
+
+    const full = await h.adapter.getContextUsage({ session_id: session.id, detail: 'full' }, ctx);
+    assert.equal(full.detail, 'full');
+    assert.equal(full.model, 'claude-sonnet-5-5');
+    assert.equal(full.total_tokens, 58000);
+    assert.equal(full.max_tokens, 200000);
+    assert.equal(full.percentage, 29);
+    assert.equal(full.source, 'runtime');
+    assert.deepEqual(full.categories, [
+      { id: 'system_prompt', name: 'System prompt', tokens: 1500, kind: 'used' },
+      { id: 'free_space', name: 'Free space', tokens: 142000, kind: 'free' },
+    ]);
+    assert.deepEqual(full.mcp_tools, [{ name: 'mcp__linear__create_issue', server_name: 'linear', tokens: 900 }]);
+    assert.deepEqual(full.memory_files, [{ path: '/tmp/CLAUDE.md', type: 'Project', tokens: 320 }]);
+    assert.deepEqual(full.agents, [{ agent_type: 'reviewer', source: 'projectSettings', tokens: 120 }]);
+    assert.deepEqual(full.skills, [{ name: 'commit', source: 'userSettings', plugin_name: 'core', tokens: 140 }]);
+    assert.ok(h.fake.last().calls.includes('getContextUsage:full'));
+
+    await h.adapter.send(
+      { session_id: session.id, client_msg_id: 'c-ctx-2', parts: text('again') },
+      ctx,
+    );
+    await idle(h, session.id);
+    const summary = await h.adapter.getContextUsage({ session_id: session.id, detail: 'summary' }, ctx);
+    assert.equal(summary.detail, 'summary');
+    assert.equal(summary.total_tokens, 58000);
+    assert.ok(h.fake.last().calls.includes('getContextUsage:summary'));
+  });
+
+  it('hides the /context local-command report from the timeline in history and live updates', async () => {
+    const { h, projectDir } = await withConfig();
+    h.fake.addSession({ id: 's-ctx-report', cwd: h.cwd, title: 'Context Report', firstPrompt: 'hello', messages: [] });
+    writeFileSync(
+      path.join(projectDir, 's-ctx-report.jsonl'),
+      [
+        JSON.stringify({
+          type: 'user',
+          uuid: 'u-ctx',
+          parentUuid: null,
+          isSidechain: false,
+          message: {
+            role: 'user',
+            content: '<command-name>/context</command-name>\n<command-message>context</command-message>\n<command-args></command-args>',
+          },
+        }),
+        JSON.stringify({
+          type: 'system',
+          subtype: 'local_command',
+          uuid: 'sys-ctx',
+          parentUuid: 'u-ctx',
+          isSidechain: false,
+          content: '<local-command-stdout>## Context Usage\n\n**Tokens:** 34k / 1m (3%)</local-command-stdout>',
+        }),
+      ].join('\n') + '\n',
+      'utf8',
+    );
+    await h.adapter.getSession({ session_id: 's-ctx-report' }, ctx);
+    const reloaded = await snapshot(h, 's-ctx-report');
+    assert.equal(reloaded.turns.length, 0, 'context report is not a chat turn');
+
+    h.fake.handler = async (q, user) => {
+      q.emit({
+        type: 'system',
+        subtype: 'local_command_output',
+        uuid: 'live-ctx',
+        content: '## Context Usage\n\n**Tokens:** 39k / 1m (4%)',
+      });
+      q.reply(user, 'answer');
+    };
+    const { session } = await h.adapter.createSession(
+      { cwd: h.cwd, initial_send: { client_msg_id: 'c-live-ctx', parts: text('hi') } },
+      ctx,
+    );
+    const live = await idle(h, session.id);
+    const texts = live.turns.flatMap((t) => t.items)
+      .filter((item) => item.type === 'message')
+      .flatMap((item) => item.type === 'message' ? item.parts : [])
+      .filter((part) => part.type === 'text')
+      .map((part) => part.type === 'text' ? part.text : '');
+    assert.ok(!texts.some((value) => value.includes('Context Usage')), 'live context report is hidden');
+    assert.ok(texts.includes('answer'));
   });
 
   it('fills the compaction notice with the summary instead of adding a summary message', async () => {

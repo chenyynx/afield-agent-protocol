@@ -18,6 +18,7 @@ import {
   CommandInvocationSchema,
   CommandSchema,
   ContentPartSchema,
+  ContextUsageSchema,
   CreateSessionRequestSchema,
   CreateSessionResponseSchema,
   IDSchema,
@@ -376,6 +377,30 @@ export class AapSessionsMeshService {
   }
 
   @method({
+    description: "Read the session runtime's context-window usage, with an optional per-category breakdown.",
+    readOnly: true,
+    idempotent: true,
+    request: z.object({
+      session_id: IDSchema,
+      detail: z.enum(["summary", "full"]).optional(),
+    }),
+    response: ContextUsageSchema,
+  })
+  async get_context_usage(
+    req: { session_id: string; detail?: "summary" | "full" },
+    ctx: RpcContext,
+  ) {
+    try {
+      if (typeof this.handler.getContextUsage !== "function") {
+        throw new AapError("unsupported_capability", "This agent does not report context usage");
+      }
+      return await this.handler.getContextUsage(req, { signal: ctx.signal });
+    } catch (err) {
+      throw toMeshCallError(err);
+    }
+  }
+
+  @method({
     description: "Fetch an earlier slice of turns (strictly `<= max_turns`) for the main session or a timeline slot.",
     readOnly: true,
     idempotent: true,
@@ -692,6 +717,8 @@ function resolveMeshTarget(methodName: string): { service: string; method: strin
       return { service: AAP_MESHCALL_SESSIONS_SERVICE, method: "run_action" };
     case AAP_METHODS.GET_SNAPSHOT:
       return { service: AAP_MESHCALL_SESSIONS_SERVICE, method: "get_snapshot" };
+    case AAP_METHODS.GET_CONTEXT_USAGE:
+      return { service: AAP_MESHCALL_SESSIONS_SERVICE, method: "get_context_usage" };
     case AAP_METHODS.GET_TIMELINE:
       return { service: AAP_MESHCALL_SESSIONS_SERVICE, method: "get_timeline" };
     case AAP_METHODS.WATCH_SESSION:

@@ -5,6 +5,7 @@ import type {
   Command,
   CommandInvocation,
   ContentPart,
+  ContextUsage,
   CreateSessionRequest,
   CreateSessionResponse,
   ID,
@@ -71,6 +72,11 @@ export interface AapHandler {
     params: { session_id: ID; max_turns?: number; include_commands?: boolean; slot_kinds?: SlotKind[] },
     ctx: CallOptions,
   ): Promise<Snapshot>;
+  /** Optional context-window breakdown; handlers that cannot report it omit this method. */
+  getContextUsage?(
+    params: { session_id: ID; detail?: "summary" | "full" },
+    ctx: CallOptions,
+  ): Promise<ContextUsage>;
   getTimeline(
     params: { session_id: ID; slot_id?: ID; epoch?: string; before_turn_seq?: number; max_turns: number },
     ctx: CallOptions,
@@ -137,6 +143,7 @@ export const AAP_METHODS = {
   REWIND_SESSION: "sessions.rewind",
   RUN_ACTION: "sessions.run_action",
   GET_SNAPSHOT: "sessions.get_snapshot",
+  GET_CONTEXT_USAGE: "sessions.get_context_usage",
   GET_TIMELINE: "sessions.get_timeline",
   WATCH_SESSION: "sessions.watch",
   SEND: "sessions.send",
@@ -190,6 +197,12 @@ export async function dispatchUnary(
       return handler.runSessionAction(params as Parameters<AapHandler["runSessionAction"]>[0], ctx);
     case AAP_METHODS.GET_SNAPSHOT:
       return handler.getSnapshot(params as Parameters<AapHandler["getSnapshot"]>[0], ctx);
+    case AAP_METHODS.GET_CONTEXT_USAGE:
+      if (typeof handler.getContextUsage !== "function") {
+        const { AapError } = await import("./errors.js");
+        throw new AapError("unsupported_capability", "This agent does not report context usage");
+      }
+      return handler.getContextUsage(params as Parameters<NonNullable<AapHandler["getContextUsage"]>>[0], ctx);
     case AAP_METHODS.GET_TIMELINE:
       return handler.getTimeline(params as Parameters<AapHandler["getTimeline"]>[0], ctx);
     case AAP_METHODS.SEND:
@@ -329,6 +342,13 @@ export class AapClient {
     options?: CallOptions,
   ): Promise<Snapshot> {
     return this.transport.unary(AAP_METHODS.GET_SNAPSHOT, params, options);
+  }
+
+  getContextUsage(
+    params: { session_id: ID; detail?: "summary" | "full" },
+    options?: CallOptions,
+  ): Promise<ContextUsage> {
+    return this.transport.unary(AAP_METHODS.GET_CONTEXT_USAGE, params as unknown as Record<string, unknown>, options);
   }
 
   getTimeline(

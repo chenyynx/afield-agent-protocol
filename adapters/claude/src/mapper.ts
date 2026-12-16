@@ -384,6 +384,13 @@ function attachmentFromImagePlaceholder(source: string): Extract<ContentPart, { 
   };
 }
 
+const CONTEXT_USAGE_HEADING_RE = /^\s*#{1,3}\s*Context Usage\b/mu;
+
+/** `/context` prints its report as a local-command stdout; clients render the structured usage instead. */
+export function isContextUsageReport(text: string): boolean {
+  return CONTEXT_USAGE_HEADING_RE.test(text);
+}
+
 /** Extracts visible output from a stored Claude `system/local_command` record (e.g. `<local-command-stdout>...</local-command-stdout>`). */
 export function localCommandOutputText(content: unknown): string | null {
   const raw =
@@ -626,7 +633,7 @@ export function buildHistory(messages: readonly HistoryMessage[], at: string): B
       });
     } else if (msg.type === "system" && msg.subtype === "local_command") {
       const text = localCommandOutputText(content);
-      if (text) {
+      if (text && !isContextUsageReport(text)) {
         cur ??= open(msg.uuid);
         cur.items.push({ id: `m_${msg.uuid}`, seq: cur.items.length, type: "message", parts: [{ type: "text", text }] });
       }
