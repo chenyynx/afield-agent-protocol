@@ -218,7 +218,7 @@ interface TimelineSlice {
 
 ### 4.4 上下文用量（`ContextUsage`）
 
-`sessions.get_context_usage` 按需返回 Runtime 当前的上下文窗口用量。`detail: "summary"` 是低成本的总体读数（供圆环与自动刷新使用）；`detail: "full"` 允许 Runtime 执行逐分类统计（供用量面板打开时使用），默认值为 `"full"`。无法逐分类统计的 Runtime 仍可返回总体字段与空数组；存储会话没有活跃进程时，适配器返回上次已知的总体读数（`source: "runtime.cache"`）。
+`sessions.get_context_usage` 按需返回 Runtime 当前的上下文窗口用量。`detail: "summary"` 是低成本的总体读数（供圆环与自动刷新使用）；`detail: "full"` 允许 Runtime 执行逐分类统计（供用量面板打开时使用），默认值为 `"full"`。无法逐分类统计的 Runtime 仍可返回总体字段与空数组；存储会话没有活跃进程时，适配器返回上次已知的读数（`source: "runtime.cache"`），如 Claude 适配器会优先返回 transcript 中最近一次 `/context` 的结构化报告，否则回退到最近回复的总体估算。
 
 | 字段 | 类型 | 必填 | 说明 |
 | --- | --- | --- | --- |

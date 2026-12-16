@@ -8,6 +8,7 @@ import {
   AAP_PROTOCOL_VERSION,
   AapError,
   AapSessionEngine,
+  ContextUsageSchema,
   cap,
   type AapHandler,
   type AgentDescriptor,
@@ -289,6 +290,8 @@ interface SessionState {
   turn: { id: ID; interrupted: boolean } | null;
   /** The compaction notice the boundary already opened, so the summary that follows fills it in instead of adding another. */
   compactionNotice?: { id: string; seq: number; target: Target };
+  /** Last structured `/context` report carried by the transcript, used when no live process can answer. */
+  storedContextUsage?: ContextUsage;
   /** User messages handed to Claude that no `result` has answered yet. */
   outstanding: Set<string>;
   /** Early-finished turns (closed after `message_stop` with `stop_reason === "end_turn"`) whose delayed `result` has not arrived yet. */
@@ -337,6 +340,8 @@ interface TranscriptRecord {
   parent_tool_use_id?: string | null;
   message?: unknown;
   content?: unknown;
+  timestamp?: string;
+  contextUsage?: unknown;
 }
 
 function isTimelineRecord(rec: TranscriptRecord): boolean {
@@ -396,6 +401,18 @@ function isMode(value: unknown): value is PermissionMode {
 }
 
 /** First-party AAP adapter for Claude Code, driven through the Claude Agent SDK (no ACP in between). */
+function storedContextUsageFromTranscript(raw: unknown, measuredAt?: string): ContextUsage | undefined {
+  if (!isRec(raw)) return undefined;
+  const parsed = ContextUsageSchema.safeParse(raw);
+  if (!parsed.success) return undefined;
+  return {
+    ...parsed.data,
+    detail: "full",
+    source: "runtime.cache",
+    ...(measuredAt ? { measured_at: measuredAt } : {}),
+  };
+}
+
 function contextUsageFromSdk(
   raw: Awaited<ReturnType<Query["getContextUsage"]>>,
   detail: "summary" | "full",
@@ -932,10 +949,15 @@ export class ClaudeAgentAdapter implements AapHandler {
     const ids = st.chain.length > 0 ? st.chain : [st.nativeId ?? st.id];
     const out: HistoryMessage[] = [];
     const seen = new Set<string>();
+    let storedContext: ContextUsage | undefined;
     for (const id of ids) {
       const records = await this.readTranscript(id);
       if (records === null) continue;
       for (const rec of transcriptMessages(records)) {
+        if (rec.type === "system" && rec.subtype === "local_command") {
+          const usage = storedContextUsageFromTranscript(rec.contextUsage, rec.timestamp);
+          if (usage) storedContext = usage;
+        }
         if (typeof rec.uuid !== "string" || seen.has(rec.uuid)) continue;
         seen.add(rec.uuid);
         // Skill launches, local-command caveats, and other harness-inserted
@@ -965,6 +987,7 @@ export class ClaudeAgentAdapter implements AapHandler {
         });
       }
     }
+    st.storedContextUsage = storedContext;
     if (out.length > 0) return out;
     return (await this.sdk.getSessionMessages(st.nativeId ?? st.id, { dir: st.cwd })) as HistoryMessage[];
   }
@@ -1393,6 +1416,7 @@ export class ClaudeAgentAdapter implements AapHandler {
         // Older CLI builds or a closing process: fall back to the stored summary below.
       }
     }
+    if (st.storedContextUsage) return st.storedContextUsage;
     const current = this.engine.getSession(st.id);
     const used = current.usage?.context_used_tokens;
     const limit = current.usage?.context_limit_tokens;
