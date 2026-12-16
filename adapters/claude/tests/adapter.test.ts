@@ -417,7 +417,7 @@ describe('ClaudeAgentAdapter — compaction', () => {
     assert.equal(usage.measured_at, '2026-12-16T01:00:00.000Z');
     assert.equal(usage.model, 'claude-sonnet-5-5');
     assert.equal(usage.total_tokens, 33953);
-    assert.equal(usage.max_tokens, undefined);
+    assert.equal(usage.max_tokens, 1000000);
     assert.equal(usage.percentage, 3);
     assert.deepEqual(usage.categories, contextUsage.categories);
     assert.deepEqual(usage.mcp_tools, contextUsage.mcp_tools);
