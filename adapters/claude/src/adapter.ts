@@ -882,7 +882,9 @@ export class ClaudeAgentAdapter implements AapHandler {
         seen.add(rec.uuid);
         // Skill launches, local-command caveats, and other harness-inserted
         // user records are marked `isMeta`; they are not conversation turns.
-        if (rec.isMeta === true) continue;
+        // Keep them for buildHistory, which also consumes the isMeta image
+        // source placeholder (it carries the path of an image paste) while
+        // hiding every other meta record.
         if (rec.type === "system" && rec.subtype === "local_command") {
           out.push({
             type: "system",
@@ -901,6 +903,7 @@ export class ClaudeAgentAdapter implements AapHandler {
           message: rec.message,
           parent_tool_use_id: typeof rec.parent_tool_use_id === "string" ? rec.parent_tool_use_id : null,
           ...(compact ? { compact: true } : {}),
+          ...(rec.isMeta === true ? { isMeta: true } : {}),
         });
       }
     }

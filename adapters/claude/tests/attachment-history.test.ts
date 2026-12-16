@@ -119,6 +119,7 @@ describe("Claude adapter attachment history", () => {
         type: "user",
         uuid: "u2",
         parent_tool_use_id: null,
+        isMeta: true,
         message: {
           role: "user",
           content: [
