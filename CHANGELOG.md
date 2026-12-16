@@ -4,6 +4,7 @@
 
 - Claude Code 历史对话保留真实的轮次起止时间与被中断的终态，工具结果保留结构化补丁与行数统计，并按消息的块下标给出可排序的字段。
 - Claude Code 提问会记录所选答案并保留跳过的题目；顶层子代理不再被当作嵌套项，可按槽位或任务单独停止；普通中断不会杀掉后台任务。
+- Claude Code 适配器按评审修正：工具结果落到它所属的轮次，未知提问字段被忽略，拒绝的提问保留标记，行数统计不再猜测写入类型或重叠编辑。
 - 宿主可以为 Codex 新对话开启首轮自动命名。生成标题会额外调用一次模型，并保留手动指定的名字。首轮极快返回时也能正确处理完成事件。（[046f32f1](https://github.com/chenyynx/afield-agent-protocol/commit/046f32f1d76c2d1347006b808f5e0144252d50e1)）
 - Codex 压缩完成后会立即报告完成状态，即使当前任务还在继续。（[3bccf0b7](https://github.com/chenyynx/afield-agent-protocol/commit/3bccf0b7bc854bfc1db3a339ad6c70cff23cf1d2)）
 - Codex 支持非阻塞提问，任务完成或重新打开对话后仍可补答。已处理的提问可以通过宿主保存的记录去重。（[476d0b4d](https://github.com/chenyynx/afield-agent-protocol/commit/476d0b4d139999b854d48ff8d0b0e180a731a381)）

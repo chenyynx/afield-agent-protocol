@@ -414,14 +414,20 @@ function isMode(value: unknown): value is PermissionMode {
 }
 
 /**
- * How a stored subagent run ended, from its own transcript: a stop marker means cancelled, a failing tool result
- * with nothing written afterwards means failed, anything else completed. The last text it wrote is its summary.
+ * How a stored subagent run ended, from its own transcript: a stop marker means cancelled, a `result` record the
+ * runtime reported as an error means failed, anything else completed. A failing tool call is not an outcome by
+ * itself, so nothing is inferred from one. The last text it wrote is its summary.
  */
 function subagentOutcome(messages: readonly HistoryMessage[]): { status: "completed" | "failed" | "cancelled"; summary?: string } {
   let interrupted = false;
+  let failed = false;
   let lastText = "";
-  let failedAfterLastText = false;
   for (const msg of messages) {
+    const raw = msg as unknown as Record<string, unknown>;
+    if (raw.type === "result") {
+      if (raw.subtype !== "success" || raw.is_error === true) failed = true;
+      continue;
+    }
     const body = isRec(msg.message) ? msg.message : {};
     const content = body.content;
     const texts = typeof content === "string" ? [content] : Array.isArray(content)
@@ -430,17 +436,10 @@ function subagentOutcome(messages: readonly HistoryMessage[]): { status: "comple
     if (texts.some((t) => /^\[Request interrupted by user(?: for tool use)?\]$/u.test(t.trim()))) interrupted = true;
     if (msg.type === "assistant") {
       const visible = texts.map((t) => t.trim()).filter(Boolean);
-      if (visible.length > 0) {
-        lastText = visible[visible.length - 1]!;
-        failedAfterLastText = false;
-      }
-    } else if (msg.type === "user" && Array.isArray(content)) {
-      for (const b of content) {
-        if (isRec(b) && b.type === "tool_result" && b.is_error === true) failedAfterLastText = true;
-      }
+      if (visible.length > 0) lastText = visible[visible.length - 1]!;
     }
   }
-  const status = interrupted ? "cancelled" : failedAfterLastText ? "failed" : "completed";
+  const status = interrupted ? "cancelled" : failed ? "failed" : "completed";
   return lastText ? { status, summary: lastText } : { status };
 }
 
@@ -729,8 +728,9 @@ export class ClaudeAgentAdapter implements AapHandler {
       selections: this.selectionsFor(st),
       commands: this.catalog?.commands ?? cur.commands,
       actions: this.sessionActions(st),
-      // A background task can be stopped on its own (`sessions.interrupt` with its slot id) while it runs.
-      ext: { ...(cur.ext ?? {}), "afield/per_task_stop_affordance": true },
+      // A background task can be stopped on its own (`sessions.interrupt` with its slot id) while a live process
+      // can take the request; without one there is nothing to stop.
+      ext: { ...(cur.ext ?? {}), "afield/per_task_stop_affordance": this.stopTaskCap(st).available },
     }));
   }
 
@@ -1141,7 +1141,8 @@ export class ClaudeAgentAdapter implements AapHandler {
         {
           id: "main",
           seq: 1,
-          status: outcome.status === "completed" ? "completed" : outcome.status === "failed" ? "error" : "interrupted",
+          // A turn status of `error` needs an error object; the slot's own status carries the failure.
+          status: outcome.status === "cancelled" ? "interrupted" : "completed",
           started_at: at,
           ended_at: at,
           items,
@@ -1633,6 +1634,7 @@ export class ClaudeAgentAdapter implements AapHandler {
       const live: LiveQuery = { q, input, abort };
       st.live = live;
       st.resumeAt = undefined;
+      this.refreshStopCaps(st);
       void this.pump(st, live);
       return live;
     })().finally(() => {
@@ -1657,7 +1659,10 @@ export class ClaudeAgentAdapter implements AapHandler {
     }
     // A process that was closed on purpose (rewind, delete, idle) must not fail a turn that a newer process now owns.
     const current = st.live === live;
-    if (current) st.live = null;
+    if (current) {
+      st.live = null;
+      this.refreshStopCaps(st);
+    }
     if (st.turn && (current || this.closed)) {
       const message = failure instanceof Error ? failure.message : failure ? String(failure) : "Claude exited before the turn finished";
       this.finishTurn(st, st.turn.interrupted || this.closed ? "interrupted" : "error", {
@@ -1680,6 +1685,7 @@ export class ClaudeAgentAdapter implements AapHandler {
     const live = st.live;
     if (!live) return;
     st.live = null;
+    this.refreshStopCaps(st);
     live.input.close();
     try {
       live.q.close();
@@ -1892,17 +1898,31 @@ export class ClaudeAgentAdapter implements AapHandler {
 
   /** The task behind a slot: by slot id, by the task id itself, or by the task a slot recorded. */
   protected taskIdForSlot(st: SessionState, slotId: ID): string | undefined {
+    const slotOf = (id: ID | undefined): SlotSummary | undefined =>
+      id === undefined ? undefined : st.slots.get(id) ?? st.logSlots.get(id);
+    const ended = (slot: SlotSummary | undefined): boolean =>
+      slot !== undefined && (slot.status === "completed" || slot.status === "failed" || slot.status === "cancelled");
+    // A finished task has nothing left to stop, however its id is reached.
+    if (ended(slotOf(slotId))) return undefined;
     const bySlot = [...st.taskSlots.entries()].find(([, slot]) => slot === slotId)?.[0];
     if (bySlot) return bySlot;
-    if (st.taskSlots.has(slotId)) return slotId;
-    const slot = st.slots.get(slotId) ?? st.logSlots.get(slotId);
-    const recorded = slot?.ext?.["claude/task_id"];
+    if (st.taskSlots.has(slotId)) return ended(slotOf(st.taskSlots.get(slotId))) ? undefined : slotId;
+    const recorded = slotOf(slotId)?.ext?.["claude/task_id"];
     return typeof recorded === "string" && recorded ? recorded : undefined;
   }
 
   /** Per-task stop is only offered while a live process can take a `stop_task` request. */
   protected stopTaskCap(st: SessionState): ReturnType<typeof cap> {
     return cap(true, typeof st.live?.q.stopTask === "function");
+  }
+
+  /** Slot stop capabilities follow the live process: re-read them when one opens or goes away. */
+  protected refreshStopCaps(st: SessionState): void {
+    const interrupt = this.stopTaskCap(st);
+    const open = (status: SlotSummary["status"]): boolean => status === "running" || status === "waiting_interaction";
+    for (const [slotId, slot] of st.slots) if (open(slot.status)) this.patchSlot(st, slotId, { capabilities: { interrupt } });
+    for (const [slotId, slot] of st.logSlots) if (open(slot.status)) this.patchLog(st, slotId, { capabilities: { interrupt } });
+    this.syncHeader(st);
   }
 
   protected async interruptAndWait(st: SessionState): Promise<void> {
@@ -2327,10 +2347,8 @@ export class ClaudeAgentAdapter implements AapHandler {
         this.recordQuestionOutcome(st, pending.toolUseId, questions, undefined);
       } else {
         const values = isRec(params.input) ? params.input : {};
-        const known = new Set(questions.map((_, idx) => `q${idx}`));
-        for (const key of Object.keys(values)) {
-          if (!known.has(key)) throw new AapError("invalid_argument", `Unknown question field: ${key}`);
-        }
+        // Fields this form does not know are ignored, not rejected: a newer client may send more than this adapter
+        // declares, and the protocol requires unknown optional fields to be tolerated.
         const answers: Record<string, string> = {};
         questions.forEach((q, idx) => {
           if (!isRec(q) || typeof q.question !== "string") return;
@@ -2584,7 +2602,19 @@ export class ClaudeAgentAdapter implements AapHandler {
       const id = apiId ?? randomUUID();
       st.currentMessage.set(key, id);
       st.streamed.add(id);
-      if (apiId) st.nativeMessageIds.add(id);
+      if (apiId) {
+        st.nativeMessageIds.add(id);
+        // An id only matters while its message streams; keep the newest few hundred so a long session cannot grow
+        // this set without bound.
+        if (st.nativeMessageIds.size > 512) {
+          let drop = st.nativeMessageIds.size - 256;
+          for (const old of st.nativeMessageIds) {
+            if (drop <= 0) break;
+            st.nativeMessageIds.delete(old);
+            drop -= 1;
+          }
+        }
+      }
       if (!parent) {
         st.messageStopReason.delete(id);
         const uuids = envelope ? this.extractMessageUuids(envelope) : [];
@@ -2757,16 +2787,11 @@ export class ClaudeAgentAdapter implements AapHandler {
     // The message body is the assembled content, so each block's position in it is its absolute index.
     const orderExt = (idx: number): Record<string, unknown> => blockOrderExt(messageId, idx);
     const idBase = messageId ?? uuid;
-    let toolOrdinal = 0;
     content.forEach((block, idx) => {
       if (!isRec(block)) return;
       if (block.type === "tool_use" && typeof block.id === "string" && typeof block.name === "string") {
         if (!parent) this.cancelEndTurnTimer(st);
-        this.upsertTool(st, target, block.id, block.name, block.input ?? {}, "in_progress", {
-          ...orderExt(idx),
-          "afield/block_index": toolOrdinal,
-        });
-        toolOrdinal += 1;
+        this.upsertTool(st, target, block.id, block.name, block.input ?? {}, "in_progress", orderExt(idx));
       } else if (streamed) {
         return;
       } else if (block.type === "text" && typeof block.text === "string" && block.text.trim()) {
@@ -2830,13 +2855,14 @@ export class ClaudeAgentAdapter implements AapHandler {
         const ref = st.tools.get(block.tool_use_id);
         if (!ref) continue;
         const output = toolResultText(block.content);
-        const answered = isRec(ref.item.output) && isRec((ref.item.output as Record<string, unknown>).answers)
+        const recorded = isRec(ref.item.output) && Array.isArray((ref.item.output as Record<string, unknown>).questions)
           ? (ref.item.output as Record<string, unknown>)
           : undefined;
+        const hasOutcome = (value: unknown): boolean => isRec(value) && (isRec(value.answers) || value.declined === true);
         let next = applyToolResult(ref.item, structured, output, block.is_error !== true);
-        if (answered && !(isRec(next.output) && isRec((next.output as Record<string, unknown>).answers))) {
-          // The question was answered through this adapter: keep those answers and add the runtime's own text.
-          next = { ...next, output: { ...answered, ...(output ? { text: output } : {}) } };
+        if (recorded && !hasOutcome(next.output)) {
+          // The question was answered or declined through this adapter: keep that record and add the runtime's text.
+          next = { ...next, output: { ...recorded, ...(output ? { text: output } : {}) } };
         }
         ref.item = next;
         this.upsert(st, ref.target, ref.item);

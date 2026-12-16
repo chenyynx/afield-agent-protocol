@@ -295,12 +295,16 @@ export function applyToolResult(item: ToolItem, result: unknown, text: string, o
   if (text) next.output = text;
   if (!isRec(result)) return next;
   const name = typeof item.ext?.["claude/tool"] === "string" ? (item.ext["claude/tool"] as string) : undefined;
-  if (name === "AskUserQuestion" && isRec(result.answers)) {
-    next.output = {
-      ...(Array.isArray(result.questions) ? { questions: result.questions } : {}),
-      answers: result.answers,
-      ...(text ? { text } : {}),
-    };
+  if (name === "AskUserQuestion") {
+    const questions = Array.isArray(result.questions) ? { questions: result.questions } : {};
+    if (isRec(result.answers)) {
+      next.output = { ...questions, answers: result.answers, ...(text ? { text } : {}) };
+      return next;
+    }
+    if (result.declined === true) {
+      next.output = { ...questions, declined: true, ...(text ? { text } : {}) };
+      return next;
+    }
     return next;
   }
   if (!name || !EDIT_TOOL_NAMES.has(name)) return next;
@@ -640,25 +644,33 @@ export function buildHistory(messages: readonly HistoryMessage[], at: string): B
     const body = isRec(msg.message) ? msg.message : {};
     const content = body.content;
     if (msg.type === "user") {
+      const toolResults = Array.isArray(content)
+        ? content.filter((b): b is Rec => isRec(b) && b.type === "tool_result")
+        : [];
+      // The transcript attaches one structured output per record; it names a single tool_result unambiguously.
+      const structured = toolResults.length === 1 ? msg.toolUseResult : undefined;
+      for (const b of toolResults) {
+        if (typeof b.tool_use_id !== "string") continue;
+        const tool = tools.get(b.tool_use_id);
+        if (!tool) continue;
+        const updated = applyToolResult(tool, structured, toolResultText(b.content), b.is_error !== true);
+        tools.set(b.tool_use_id, updated);
+        // The answer may arrive after a later turn opened (a steered message, a continuation); the tool belongs to
+        // whichever turn holds it, not to the turn that is current when the record is read.
+        for (const turn of turns) {
+          const at = turn.items.findIndex((item) => item.id === updated.id);
+          if (at >= 0) {
+            turn.items[at] = updated;
+            break;
+          }
+        }
+      }
       if (isInterruptRecord(content)) {
         // A stop ends the turn it interrupted; it neither opens a turn nor becomes a prompt.
         if (cur) interrupted.add(cur.id);
         continue;
       }
-      if (Array.isArray(content)) {
-        for (const b of content) {
-          if (!isRec(b) || b.type !== "tool_result" || typeof b.tool_use_id !== "string") continue;
-          const tool = tools.get(b.tool_use_id);
-          if (!tool) continue;
-          const updated = applyToolResult(tool, msg.toolUseResult, toolResultText(b.content), b.is_error !== true);
-          tools.set(b.tool_use_id, updated);
-          if (cur) {
-            const at = cur.items.findIndex((item) => item.id === updated.id);
-            if (at >= 0) cur.items[at] = updated;
-          }
-        }
-      }
-      const hasToolResult = Array.isArray(content) && content.some((b) => isRec(b) && b.type === "tool_result");
+      const hasToolResult = toolResults.length > 0;
       if (msg.compact) {
         // The summary Claude wrote for the compacted part: a notice on the timeline, not a prompt from the user.
         cur = open(msg.uuid, undefined, timestamp);
@@ -709,7 +721,6 @@ export function buildHistory(messages: readonly HistoryMessage[], at: string): B
       // One record for the message: its array positions are the block indexes Claude assembled.
       const whole = nativeId !== undefined && recordsPerMessage.get(nativeId) === 1;
       const idBase = whole ? nativeId! : msg.uuid;
-      let toolOrdinal = 0;
       content.forEach((b, idx) => {
         if (!isRec(b) || !cur) return;
         const seq = cur.items.length;
@@ -722,11 +733,7 @@ export function buildHistory(messages: readonly HistoryMessage[], at: string): B
         } else if (b.type === "redacted_thinking") {
           cur.items.push({ id: `th_${idBase}_${idx}`, seq, type: "thinking", text: "", redacted: true, ext: orderExt });
         } else if (b.type === "tool_use" && typeof b.id === "string" && typeof b.name === "string") {
-          const item = buildToolItem(b.id, seq, b.name, b.input, "failed", {
-            ...orderExt,
-            ...(whole ? { "afield/block_index": toolOrdinal } : {}),
-          });
-          if (whole) toolOrdinal += 1;
+          const item = buildToolItem(b.id, seq, b.name, b.input, "failed", orderExt);
           tools.set(b.id, item);
           cur.items.push(item);
           if (b.name === "TodoWrite") todos = todosToEntries(b.input);

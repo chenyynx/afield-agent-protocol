@@ -59,8 +59,9 @@ export function toolLineStat(name: string, input: unknown, result: unknown, ok: 
   const i = isRec(input) ? input : {};
   const r = isRec(result) ? result : {};
   if (name === "Write") {
-    // A Write over an existing file is reported, not counted; only a create has a known whole-file diff.
+    // Without the runtime's own kind a Write may have created or replaced the file; never guess which.
     if (r.type === "update") return { kind: "skipped", reason: "write_update" };
+    if (r.type !== "create") return { kind: "uncounted", reason: "unknown_write_kind" };
     if (typeof i.content !== "string") return { kind: "uncounted", reason: "no_content" };
     return { kind: "counted", added: lines(i.content).length, removed: 0 };
   }
@@ -72,14 +73,24 @@ export function toolLineStat(name: string, input: unknown, result: unknown, ok: 
   if (edits.length === 0) return { kind: "uncounted", reason: "no_edits" };
   let added = 0;
   let removed = 0;
+  const oldTexts: string[] = [];
+  const newTexts: string[] = [];
   for (const edit of edits) {
     if (!isRec(edit) || typeof edit.old_string !== "string" || typeof edit.new_string !== "string") {
       return { kind: "uncounted", reason: "no_strings" };
     }
-    const stat = countEdit(edit.old_string, edit.new_string);
+    const oldText = edit.old_string;
+    const newText = edit.new_string;
+    // Edits apply in order to one file. When a later edit touches text an earlier one produced or replaced, the
+    // per-edit counts overlap and their sum would overcount, so the whole call stays uncounted.
+    const overlaps = oldTexts.some((o) => o.includes(oldText)) || newTexts.some((n) => n.includes(oldText) || n === newText);
+    if (overlaps) return { kind: "uncounted", reason: "overlapping_edits" };
+    const stat = countEdit(oldText, newText);
     if (stat.kind !== "counted") return stat;
     added += stat.added;
     removed += stat.removed;
+    oldTexts.push(oldText);
+    newTexts.push(newText);
   }
   return { kind: "counted", added, removed };
 }

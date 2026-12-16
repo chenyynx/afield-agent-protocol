@@ -136,28 +136,60 @@ describe('Claude adapter — question answers', () => {
     assert.equal(output.text, 'Answer recorded');
   });
 
-  it('rejects an unknown field and a submit that answers nothing', async () => {
+  it('ignores unknown fields and rejects a submit that answers nothing', async () => {
     const h = await setup();
-    const out: { result?: { behavior: string } } = {};
+    const out: { result?: { behavior: string; updatedInput?: { answers?: Record<string, string> } } } = {};
     askQuestion(h, out);
     const { session } = await h.adapter.createSession({ cwd: h.cwd, initial_send: { client_msg_id: 'c1', parts: text('ask me') } }, ctx);
     const i = await firstInteraction(h, session.id);
-    await assert.rejects(
-      () => h.adapter.interact({ session_id: session.id, interaction_id: i.id, action_id: 'submit', input: { q9: 'Red' } as never }, ctx),
-      /Unknown question field/,
-    );
     await assert.rejects(
       () => h.adapter.interact({ session_id: session.id, interaction_id: i.id, action_id: 'submit', input: {} as never }, ctx),
       /No question was answered/,
     );
     // Still open: a rejected submission does not consume the interaction.
     assert.equal((await snapshot(h, session.id)).interactions.length, 1);
-    await h.adapter.interact({ session_id: session.id, interaction_id: i.id, action_id: 'decline' }, ctx);
+    // A field this form does not know is tolerated (a newer client may send more than the adapter declares).
+    await h.adapter.interact({
+      session_id: session.id,
+      interaction_id: i.id,
+      action_id: 'submit',
+      input: { q0: 'Red', q9: 'Other', note: 'x' } as never,
+    }, ctx);
     await idle(h, session.id);
-    assert.equal(out.result?.behavior, 'deny');
-    const tool = (await snapshot(h, session.id)).turns.flatMap((t) => t.items).find((item) => item.id === 'tu_q');
+    assert.equal(out.result?.behavior, 'allow');
+    assert.deepEqual(out.result?.updatedInput?.answers, { 'Which color?': 'Red' });
+  });
+
+  it('keeps a declined question recorded when the runtime sends its own result', async () => {
+    const h = await setup();
+    const out: { result?: { behavior: string } } = {};
+    h.fake.handler = async (q, user) => {
+      q.emit({
+        type: 'assistant',
+        uuid: 'a_question',
+        parent_tool_use_id: null,
+        message: { id: 'msg_question', content: [{ type: 'tool_use', id: 'tu_q', name: 'AskUserQuestion', input: QUESTION_INPUT }] },
+      });
+      const canUse = q.options.canUseTool as CanUse;
+      out.result = await canUse('AskUserQuestion', QUESTION_INPUT, { toolUseID: 'tu_q', signal: new AbortController().signal });
+      q.emit({
+        type: 'user',
+        uuid: 'u_result',
+        parent_tool_use_id: null,
+        message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'tu_q', content: 'The user chose not to answer these questions.' }] },
+      });
+      q.reply(user, 'done');
+    };
+    const { session } = await h.adapter.createSession({ cwd: h.cwd, initial_send: { client_msg_id: 'c1', parts: text('ask me') } }, ctx);
+    const i = await firstInteraction(h, session.id);
+    await h.adapter.interact({ session_id: session.id, interaction_id: i.id, action_id: 'decline' }, ctx);
+    const snap = await idle(h, session.id);
+    const tool = snap.turns.flatMap((t) => t.items).find((item) => item.id === 'tu_q');
     assert.ok(tool && tool.type === 'tool');
-    assert.equal((tool.output as { declined?: boolean }).declined, true);
+    const output = tool.output as { declined?: boolean; questions?: unknown[]; text?: string };
+    assert.equal(output.declined, true);
+    assert.equal(output.questions?.length, 2);
+    assert.equal(output.text, 'The user chose not to answer these questions.');
   });
 });
 
@@ -285,6 +317,119 @@ describe('Claude adapter — subagent slots and per-task stop', () => {
     assert.equal(slot.parent_item_id, undefined);
     assert.equal(slot.ext?.['claude/dispatch_item_id'], 'tu_sub');
     assert.equal(slot.ext?.['claude/agent_id'], 'agent_1');
+  });
+});
+
+describe('Claude adapter — stored subagent failure', () => {
+  it('reports a failed run from its result record without claiming a turn error it cannot describe', async () => {
+    const h = await setup();
+    h.fake.addSession({
+      id: 's-sub-failed',
+      cwd: h.cwd,
+      title: 'Stored',
+      messages: [
+        { type: 'user', uuid: 'u1', parent_tool_use_id: null, message: { role: 'user', content: 'explore' } },
+        {
+          type: 'assistant',
+          uuid: 'a1',
+          parent_tool_use_id: null,
+          message: { id: 'msg_1', content: [{ type: 'tool_use', id: 'tu_sub', name: 'Agent', input: { description: 'Explore', prompt: 'go' } }] },
+        },
+      ],
+    });
+    h.fake.api.listSubagents = async () => ['agent_2'];
+    h.fake.api.getSubagentMessages = async () => [
+      { type: 'user', uuid: 'su1', parent_tool_use_id: null, message: { role: 'user', content: 'go' } },
+      {
+        type: 'assistant',
+        uuid: 'sa1',
+        parent_tool_use_id: null,
+        message: { id: 'msg_s', content: [{ type: 'tool_use', id: 'st1', name: 'Bash', input: { command: 'false' } }] },
+      },
+      { type: 'user', uuid: 'su2', parent_tool_use_id: null, message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'st1', content: 'boom', is_error: true }] } },
+      { type: 'result', subtype: 'error_during_execution', is_error: true, uuid: 'sr1' },
+    ] as never;
+    const { session } = await h.adapter.getSession({ session_id: 's-sub-failed' }, ctx);
+    const snap = await snapshot(h, session.id);
+    const slot = snap.slots.find((s) => s.role === 'subagent');
+    assert.ok(slot);
+    assert.equal(slot.status, 'failed', 'the runtime reported the run as failed');
+    const slotSnap = await h.adapter.getSlot({ session_id: session.id, slot_id: slot.id }, ctx);
+    assert.ok(slotSnap.kind === 'timeline');
+    assert.equal(slotSnap.turns[0]?.status, 'completed', 'no turn error is invented without an error object');
+    assert.equal(slotSnap.turns[0]?.error, undefined);
+  });
+
+  it('keeps a run completed when only a tool call failed', async () => {
+    const h = await setup();
+    h.fake.addSession({
+      id: 's-sub-tool-error',
+      cwd: h.cwd,
+      title: 'Stored',
+      messages: [
+        { type: 'user', uuid: 'u1', parent_tool_use_id: null, message: { role: 'user', content: 'explore' } },
+        {
+          type: 'assistant',
+          uuid: 'a1',
+          parent_tool_use_id: null,
+          message: { id: 'msg_1', content: [{ type: 'tool_use', id: 'tu_sub', name: 'Agent', input: { description: 'Explore', prompt: 'go' } }] },
+        },
+      ],
+    });
+    h.fake.api.listSubagents = async () => ['agent_3'];
+    h.fake.api.getSubagentMessages = async () => [
+      { type: 'user', uuid: 'su1', parent_tool_use_id: null, message: { role: 'user', content: 'go' } },
+      {
+        type: 'assistant',
+        uuid: 'sa1',
+        parent_tool_use_id: null,
+        message: { id: 'msg_s', content: [{ type: 'tool_use', id: 'st1', name: 'Bash', input: { command: 'false' } }] },
+      },
+      { type: 'user', uuid: 'su2', parent_tool_use_id: null, message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'st1', content: 'boom', is_error: true }] } },
+      { type: 'assistant', uuid: 'sa2', parent_tool_use_id: null, message: { id: 'msg_s2', content: [{ type: 'text', text: 'recovered' }] } },
+    ];
+    const { session } = await h.adapter.getSession({ session_id: 's-sub-tool-error' }, ctx);
+    const slot = (await snapshot(h, session.id)).slots.find((s) => s.role === 'subagent');
+    assert.ok(slot);
+    assert.equal(slot.status, 'completed');
+    assert.equal(slot.summary, 'recovered');
+  });
+});
+
+describe('Claude adapter — stop capability lifecycle', () => {
+  it('follows the live process: caps and the session flag drop when it closes, and a finished slot cannot be stopped', async () => {
+    const h = await setup();
+    h.fake.handler = async (q, user) => {
+      const sessionId = String(user.session_id);
+      q.emit({
+        type: 'system',
+        subtype: 'task_started',
+        uuid: 'sys_task',
+        task_id: 'task_1',
+        tool_use_id: 'tu_agent',
+        description: 'Explore',
+        subagent_type: 'Explore',
+      });
+      const running = await waitFor(() => snapshot(h, sessionId), (s) => s.slots.length > 0, 'slot');
+      assert.equal(running.slots[0]!.capabilities?.interrupt?.available, true);
+      assert.equal(running.session.ext?.['afield/per_task_stop_affordance'], true);
+
+      q.emit({ type: 'system', subtype: 'task_notification', uuid: 'sys_done', task_id: 'task_1', status: 'completed', summary: 'done' });
+      const finished = await waitFor(() => snapshot(h, sessionId), (s) => s.slots[0]?.status === 'completed', 'finished slot');
+      assert.equal(finished.slots[0]!.capabilities?.interrupt, undefined, 'a finished slot offers no stop');
+      await assert.rejects(
+        () => h.adapter.interrupt({ session_id: sessionId, slot_id: finished.slots[0]!.id }, ctx),
+        /No running task/,
+      );
+      await assert.rejects(() => h.adapter.interrupt({ session_id: sessionId, slot_id: 'task_1' }, ctx), /No running task/);
+
+      // The live process goes away: nothing can take a `stop_task` request any more.
+      q.close();
+      const closed = await waitFor(() => snapshot(h, sessionId), (s) => s.session.ext?.['afield/per_task_stop_affordance'] === false, 'live closed');
+      assert.equal(closed.session.ext?.['afield/per_task_stop_affordance'], false);
+    };
+    const { session } = await h.adapter.createSession({ cwd: h.cwd, initial_send: { client_msg_id: 'c1', parts: text('explore') } }, ctx);
+    await waitFor(() => snapshot(h, session.id), (s) => s.session.ext?.['afield/per_task_stop_affordance'] === false, 'live closed');
   });
 });
 

@@ -67,7 +67,6 @@ describe('Claude adapter — reloaded turn facts, answers and ordering', () => {
     });
     assert.equal(tool.ext?.['afield/native_message_id'], 'msg_1');
     assert.equal(tool.ext?.['afield/content_block_index'], 1);
-    assert.equal(tool.ext?.['afield/block_index'], 0);
     assert.deepEqual(tool.ext?.['afield/line_stat'], { kind: 'counted', added: 1, removed: 1 });
     assert.equal(tool.ext?.['claude/file_write_kind'], 'update');
     assert.ok(Array.isArray(tool.ext?.['claude/structured_patch']));
@@ -137,6 +136,134 @@ describe('Claude adapter — reloaded turn facts, answers and ordering', () => {
   });
 });
 
+describe('Claude adapter — reloaded tool results', () => {
+  const at = '2026-12-16T00:00:00.000Z';
+
+  it('applies a tool result that arrives after a later turn opened', () => {
+    const messages: HistoryMessage[] = [
+      { type: 'user', uuid: 'u1', parent_tool_use_id: null, message: { role: 'user', content: 'edit it' } },
+      {
+        type: 'assistant',
+        uuid: 'a1',
+        parent_tool_use_id: null,
+        message: { id: 'msg_1', content: [{ type: 'tool_use', id: 't1', name: 'Edit', input: { file_path: '/x.ts', old_string: 'a', new_string: 'b' } }] },
+      },
+      { type: 'user', uuid: 'u2', parent_tool_use_id: null, message: { role: 'user', content: 'also do this' } },
+      {
+        type: 'assistant',
+        uuid: 'a2',
+        parent_tool_use_id: null,
+        message: { id: 'msg_2', content: [{ type: 'text', text: 'on it' }] },
+      },
+      {
+        type: 'user',
+        uuid: 'u3',
+        parent_tool_use_id: null,
+        message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 't1', content: 'ok' }] },
+        toolUseResult: { type: 'update', filePath: '/x.ts', oldString: 'a', newString: 'b' },
+      },
+    ];
+    const { turns } = buildHistory(messages, at);
+    assert.equal(turns.length, 2);
+    const tool = turns[0]!.items.find((item) => item.id === 't1');
+    assert.ok(tool && tool.type === 'tool');
+    assert.equal(tool.status, 'completed', 'the tool of the first turn gets its result');
+    assert.equal(tool.output, 'ok');
+    assert.deepEqual(tool.ext?.['afield/line_stat'], { kind: 'counted', added: 1, removed: 1 });
+  });
+
+  it('keeps the results of a record that also carries the stop marker', () => {
+    const messages: HistoryMessage[] = [
+      { type: 'user', uuid: 'u1', parent_tool_use_id: null, message: { role: 'user', content: 'run' } },
+      {
+        type: 'assistant',
+        uuid: 'a1',
+        parent_tool_use_id: null,
+        message: { id: 'msg_1', content: [{ type: 'tool_use', id: 't1', name: 'Bash', input: { command: 'ls' } }] },
+      },
+      {
+        type: 'user',
+        uuid: 'u2',
+        parent_tool_use_id: null,
+        message: {
+          role: 'user',
+          content: [
+            { type: 'tool_result', tool_use_id: 't1', content: 'a.ts' },
+            { type: 'text', text: '[Request interrupted by user]' },
+          ],
+        },
+      },
+    ];
+    const { turns } = buildHistory(messages, at);
+    const tool = turns[0]!.items.find((item) => item.id === 't1');
+    assert.ok(tool && tool.type === 'tool');
+    assert.equal(tool.status, 'completed');
+    assert.equal(tool.output, 'a.ts');
+    assert.equal(turns[0]!.status, 'interrupted');
+  });
+
+  it('applies a structured result only to a record with one tool result', () => {
+    const messages: HistoryMessage[] = [
+      { type: 'user', uuid: 'u1', parent_tool_use_id: null, message: { role: 'user', content: 'edit both' } },
+      {
+        type: 'assistant',
+        uuid: 'a1',
+        parent_tool_use_id: null,
+        message: {
+          id: 'msg_1',
+          content: [
+            { type: 'tool_use', id: 't1', name: 'Edit', input: { file_path: '/x.ts', old_string: 'a', new_string: 'b' } },
+            { type: 'tool_use', id: 't2', name: 'Edit', input: { file_path: '/y.ts', old_string: 'c', new_string: 'd' } },
+          ],
+        },
+      },
+      {
+        type: 'user',
+        uuid: 'u2',
+        parent_tool_use_id: null,
+        message: {
+          role: 'user',
+          content: [
+            { type: 'tool_result', tool_use_id: 't1', content: 'ok' },
+            { type: 'tool_result', tool_use_id: 't2', content: 'ok' },
+          ],
+        },
+        toolUseResult: { type: 'update', filePath: '/x.ts', oldString: 'a', newString: 'b' },
+      },
+    ];
+    const { turns } = buildHistory(messages, at);
+    const tools = turns[0]!.items.filter((item) => item.type === 'tool');
+    assert.equal(tools.length, 2);
+    for (const tool of tools) assert.equal(tool.ext?.['afield/line_stat'], undefined, 'an ambiguous structured result is not applied');
+  });
+
+  it('restores a declined question as declined', () => {
+    const messages: HistoryMessage[] = [
+      { type: 'user', uuid: 'u1', parent_tool_use_id: null, message: { role: 'user', content: 'ask me' } },
+      {
+        type: 'assistant',
+        uuid: 'a1',
+        parent_tool_use_id: null,
+        message: { id: 'msg_1', content: [{ type: 'tool_use', id: 'q1', name: 'AskUserQuestion', input: QUESTION_INPUT }] },
+      },
+      {
+        type: 'user',
+        uuid: 'u2',
+        parent_tool_use_id: null,
+        message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'q1', content: 'The user chose not to answer these questions.' }] },
+        toolUseResult: { questions: QUESTION_INPUT.questions, declined: true },
+      },
+    ];
+    const { turns } = buildHistory(messages, at);
+    const tool = turns[0]!.items.find((item) => item.id === 'q1');
+    assert.ok(tool && tool.type === 'tool');
+    const output = tool.output as { declined?: boolean; answers?: unknown; text?: string };
+    assert.equal(output.declined, true);
+    assert.equal(output.answers, undefined);
+    assert.equal(output.text, 'The user chose not to answer these questions.');
+  });
+});
+
 describe('Claude adapter — line statistics', () => {
   it('counts edits, skips updates and failures, and leaves notebooks uncounted', () => {
     assert.deepEqual(toolLineStat('Edit', { old_string: 'a\nb\nc', new_string: 'a\nx\nc' }, undefined, true), {
@@ -150,6 +277,14 @@ describe('Claude adapter — line statistics', () => {
     );
     assert.deepEqual(toolLineStat('Write', { content: 'one\ntwo\n' }, { type: 'create' }, true), { kind: 'counted', added: 2, removed: 0 });
     assert.deepEqual(toolLineStat('Write', { content: 'one\ntwo' }, { type: 'update' }, true), { kind: 'skipped', reason: 'write_update' });
+    // Without the runtime's kind a Write may have created or replaced the file: never guessed.
+    assert.deepEqual(toolLineStat('Write', { content: 'one\ntwo' }, {}, true), { kind: 'uncounted', reason: 'unknown_write_kind' });
+    assert.deepEqual(toolLineStat('Write', { content: 'one\ntwo' }, undefined, true), { kind: 'uncounted', reason: 'unknown_write_kind' });
+    // A later edit touching text an earlier one produced would be double counted.
+    assert.deepEqual(
+      toolLineStat('MultiEdit', { edits: [{ old_string: 'a', new_string: 'a\nb' }, { old_string: 'b', new_string: 'c' }] }, undefined, true),
+      { kind: 'uncounted', reason: 'overlapping_edits' },
+    );
     assert.deepEqual(toolLineStat('Edit', { old_string: 'a', new_string: 'b' }, undefined, false), { kind: 'skipped', reason: 'failed' });
     assert.deepEqual(toolLineStat('NotebookEdit', { notebook_path: '/n.ipynb' }, undefined, true), { kind: 'uncounted', reason: 'notebook_edit' });
     assert.equal(toolLineStat('Bash', { command: 'ls' }, undefined, true), undefined);

@@ -19,7 +19,6 @@ can ignore them.
 | --- | --- | --- |
 | message / thinking / tool item | `afield/native_message_id` | the API message the block belongs to |
 | message / thinking / tool item | `afield/content_block_index` with `afield/content_block_index_source: "message"` | the block's absolute index in that message; only declared when it is known |
-| tool item | `afield/block_index` | the tool's ordinal among that message's tools |
 | tool item | `afield/line_stat` | `{kind:"counted",added,removed}`, `{kind:"skipped",reason}` or `{kind:"uncounted",reason}` |
 | tool item | `claude/structured_patch`, `claude/file_write_kind` | the runtime's patch, and whether a Write created or updated the file |
 | tool item (AskUserQuestion) | `output` | `{questions, answers}` or `{questions, declined}`, plus the runtime's `text` |
