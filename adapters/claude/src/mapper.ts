@@ -564,31 +564,34 @@ export function buildHistory(messages: readonly HistoryMessage[], at: string): B
           title: "Context compacted",
           ...(summary ? { detail: summary } : {}),
         });
-      } else if (msg.isMeta !== true) {
-        const parts = hasToolResult ? null : userTextToParts(content);
-        if (parts) {
-          cur = open(msg.uuid, msg.uuid);
-          cur.items.push({ id: `u_${msg.uuid}`, seq: 0, type: "user", parts });
-        } else if (!hasToolResult && cur) {
-          // The source path for an image input arrives as a separate synthetic
-          // user record right after the real prompt. Fold it back into that
-          // prompt's `[image]` placeholders instead of opening a new turn.
-          const sources = imagePlaceholderPaths(content);
-          const userItem = sources.length > 0
-            ? [...cur.items].reverse().find((item) => item.type === "user")
-            : undefined;
-          if (sources.length > 0 && userItem?.type === "user") {
-            let itemParts = [...userItem.parts];
-            for (const source of sources) {
-              const placeholder = itemParts.findIndex((part) => part.type === "text" && part.text === "[image]");
-              if (placeholder < 0) break;
-              itemParts = [
-                ...itemParts.slice(0, placeholder),
-                attachmentFromImagePlaceholder(source),
-                ...itemParts.slice(placeholder + 1),
-              ];
+      } else {
+        const sources = imagePlaceholderPaths(content);
+        if (msg.isMeta !== true || sources.length > 0) {
+          const parts = hasToolResult ? null : userTextToParts(content);
+          if (parts) {
+            cur = open(msg.uuid, msg.uuid);
+            cur.items.push({ id: `u_${msg.uuid}`, seq: 0, type: "user", parts });
+          } else if (!hasToolResult && cur) {
+            // The source path for an image input arrives as a separate
+            // synthetic user record (isMeta) right after the real prompt.
+            // Fold it back into that prompt's `[image]` placeholders instead
+            // of opening a new turn.
+            const userItem = sources.length > 0
+              ? [...cur.items].reverse().find((item) => item.type === "user")
+              : undefined;
+            if (sources.length > 0 && userItem?.type === "user") {
+              let itemParts = [...userItem.parts];
+              for (const source of sources) {
+                const placeholder = itemParts.findIndex((part) => part.type === "text" && part.text === "[image]");
+                if (placeholder < 0) break;
+                itemParts = [
+                  ...itemParts.slice(0, placeholder),
+                  attachmentFromImagePlaceholder(source),
+                  ...itemParts.slice(placeholder + 1),
+                ];
+              }
+              userItem.parts = itemParts;
             }
-            userItem.parts = itemParts;
           }
         }
       }
