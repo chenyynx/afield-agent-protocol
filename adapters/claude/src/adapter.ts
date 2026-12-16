@@ -74,6 +74,8 @@ import {
   AGENT_TOOL_NAMES,
   CLAUDE_MODES,
   COMPACTION_MARKER,
+  applyToolResult,
+  blockOrderExt,
   buildClaudeCapabilities,
   buildHistory,
   buildPreSessionSelections,
@@ -242,6 +244,10 @@ interface BlockAcc {
   json: string;
   name?: string;
   dirty: boolean;
+  /** The message the block belongs to and its absolute index in it; only declared when the id is the API's. */
+  messageId?: string;
+  blockIndex?: number;
+  native?: boolean;
 }
 
 interface ToolRef {
@@ -258,6 +264,8 @@ type PendingInteraction =
       kind: "permission" | "question" | "plan";
       input: Record<string, unknown>;
       suggestions: PermissionUpdate[];
+      /** The `tool_use` the request belongs to, so an answer can be recorded on its tool item. */
+      toolUseId?: string;
       resolve: (result: PermissionResult) => void;
     }
   | {
@@ -306,6 +314,8 @@ interface SessionState {
   messageStopReason: Map<string, string>;
   messageUserUuids: Map<string, string[]>;
   streamed: Set<string>;
+  /** Ids of messages the API named (as opposed to a local fallback), whose block indexes can be declared. */
+  nativeMessageIds: Set<string>;
   tools: Map<string, ToolRef>;
   agentCalls: Map<string, { description: string; subagentType?: string }>;
   slots: Map<ID, TimelineSlot>;
@@ -342,6 +352,9 @@ interface TranscriptRecord {
   content?: unknown;
   timestamp?: string;
   contextUsage?: unknown;
+  /** The transcript's structured tool output for a `tool_result` record. */
+  toolUseResult?: unknown;
+  tool_use_result?: unknown;
 }
 
 function isTimelineRecord(rec: TranscriptRecord): boolean {
@@ -398,6 +411,36 @@ function clip(text: string, max: number): string {
 
 function isMode(value: unknown): value is PermissionMode {
   return typeof value === "string" && CLAUDE_MODES.some((m) => m.value === value);
+}
+
+/**
+ * How a stored subagent run ended, from its own transcript: a stop marker means cancelled, a `result` record the
+ * runtime reported as an error means failed, anything else completed. A failing tool call is not an outcome by
+ * itself, so nothing is inferred from one. The last text it wrote is its summary.
+ */
+function subagentOutcome(messages: readonly HistoryMessage[]): { status: "completed" | "failed" | "cancelled"; summary?: string } {
+  let interrupted = false;
+  let failed = false;
+  let lastText = "";
+  for (const msg of messages) {
+    const raw = msg as unknown as Record<string, unknown>;
+    if (raw.type === "result") {
+      if (raw.subtype !== "success" || raw.is_error === true) failed = true;
+      continue;
+    }
+    const body = isRec(msg.message) ? msg.message : {};
+    const content = body.content;
+    const texts = typeof content === "string" ? [content] : Array.isArray(content)
+      ? content.flatMap((b) => (isRec(b) && b.type === "text" && typeof b.text === "string" ? [b.text] : []))
+      : [];
+    if (texts.some((t) => /^\[Request interrupted by user(?: for tool use)?\]$/u.test(t.trim()))) interrupted = true;
+    if (msg.type === "assistant") {
+      const visible = texts.map((t) => t.trim()).filter(Boolean);
+      if (visible.length > 0) lastText = visible[visible.length - 1]!;
+    }
+  }
+  const status = interrupted ? "cancelled" : failed ? "failed" : "completed";
+  return lastText ? { status, summary: lastText } : { status };
 }
 
 /** First-party AAP adapter for Claude Code, driven through the Claude Agent SDK (no ACP in between). */
@@ -643,6 +686,7 @@ export class ClaudeAgentAdapter implements AapHandler {
       messageStopReason: new Map(),
       messageUserUuids: new Map(),
       streamed: new Set(),
+      nativeMessageIds: new Set(),
       tools: new Map(),
       agentCalls: new Map(),
       slots: new Map(),
@@ -684,6 +728,9 @@ export class ClaudeAgentAdapter implements AapHandler {
       selections: this.selectionsFor(st),
       commands: this.catalog?.commands ?? cur.commands,
       actions: this.sessionActions(st),
+      // A background task can be stopped on its own (`sessions.interrupt` with its slot id) while a live process
+      // can take the request; without one there is nothing to stop.
+      ext: { ...(cur.ext ?? {}), "afield/per_task_stop_affordance": this.stopTaskCap(st).available },
     }));
   }
 
@@ -983,6 +1030,7 @@ export class ClaudeAgentAdapter implements AapHandler {
         }
         const content = isRec(rec.message) ? rec.message.content : undefined;
         const compact = rec.isCompactSummary === true || compactSummaryText(content) !== null;
+        const toolResult = rec.toolUseResult ?? rec.tool_use_result;
         out.push({
           type: rec.type === "assistant" ? "assistant" : "user",
           uuid: rec.uuid,
@@ -990,6 +1038,8 @@ export class ClaudeAgentAdapter implements AapHandler {
           parent_tool_use_id: typeof rec.parent_tool_use_id === "string" ? rec.parent_tool_use_id : null,
           ...(compact ? { compact: true } : {}),
           ...(rec.isMeta === true ? { isMeta: true } : {}),
+          ...(typeof rec.timestamp === "string" ? { timestamp: rec.timestamp } : {}),
+          ...(toolResult !== undefined ? { toolUseResult: toolResult } : {}),
         });
       }
     }
@@ -1065,15 +1115,22 @@ export class ClaudeAgentAdapter implements AapHandler {
       const match = [...unmatched.entries()].find(([, c]) => c.prompt && prompt.trim() === c.prompt.trim());
       if (match) unmatched.delete(match[0]);
       const slotId = `sub_${match?.[0] ?? agentId}`;
+      const outcome = subagentOutcome(raw);
       const summary: TimelineSlot = {
         id: slotId,
         kind: "timeline",
         role: "subagent",
         title: match?.[1].description ?? "Subagent",
-        status: "completed",
-        ...(match ? { parent_turn_id: match[1].turnId, parent_item_id: match[0] } : {}),
+        status: outcome.status,
+        ...(outcome.summary ? { summary: clip(outcome.summary, 200) } : {}),
+        ...(match ? { parent_turn_id: match[1].turnId } : {}),
         updated_at: at,
-        ext: { "claude/agent_id": agentId, ...(match?.[1].subagentType ? { "claude/subagent_type": match[1].subagentType } : {}) },
+        ext: {
+          "claude/agent_id": agentId,
+          // The dispatching tool call is a link, not a parent card (see `ensureSubagentSlot`).
+          ...(match ? { "claude/dispatch_item_id": match[0] } : {}),
+          ...(match?.[1].subagentType ? { "claude/subagent_type": match[1].subagentType } : {}),
+        },
       };
       this.engine.upsertTimelineSlot(st.id, summary);
       st.slots.set(slotId, summary);
@@ -1081,7 +1138,15 @@ export class ClaudeAgentAdapter implements AapHandler {
       const items = built.turns.flatMap((t) => t.items).map((it, seq) => ({ ...it, seq }));
       this.engine.upsertTurn(
         st.id,
-        { id: "main", seq: 1, status: "completed", started_at: at, ended_at: at, items },
+        {
+          id: "main",
+          seq: 1,
+          // A turn status of `error` needs an error object; the slot's own status carries the failure.
+          status: outcome.status === "cancelled" ? "interrupted" : "completed",
+          started_at: at,
+          ended_at: at,
+          items,
+        },
         { slotId, silent: true },
       );
     }
@@ -1557,6 +1622,9 @@ export class ClaudeAgentAdapter implements AapHandler {
           includePartialMessages: true,
           forwardSubagentText: true,
           agentProgressSummaries: true,
+          // This adapter renders a per-task stop control (`sessions.interrupt` with a slot id -> `stop_task`), so a
+          // plain interrupt only aborts the turn and leaves running background tasks to be stopped one at a time.
+          perTaskStopAffordance: true,
           canUseTool: (toolName: string, toolInput: Record<string, unknown>, opts: Parameters<sdk.CanUseTool>[2]) =>
             this.onCanUseTool(st, toolName, toolInput, opts),
           onElicitation: (request: ElicitationRequest, opts: Parameters<sdk.OnElicitation>[1]) =>
@@ -1566,6 +1634,7 @@ export class ClaudeAgentAdapter implements AapHandler {
       const live: LiveQuery = { q, input, abort };
       st.live = live;
       st.resumeAt = undefined;
+      this.refreshStopCaps(st);
       void this.pump(st, live);
       return live;
     })().finally(() => {
@@ -1590,7 +1659,10 @@ export class ClaudeAgentAdapter implements AapHandler {
     }
     // A process that was closed on purpose (rewind, delete, idle) must not fail a turn that a newer process now owns.
     const current = st.live === live;
-    if (current) st.live = null;
+    if (current) {
+      st.live = null;
+      this.refreshStopCaps(st);
+    }
     if (st.turn && (current || this.closed)) {
       const message = failure instanceof Error ? failure.message : failure ? String(failure) : "Claude exited before the turn finished";
       this.finishTurn(st, st.turn.interrupted || this.closed ? "interrupted" : "error", {
@@ -1613,6 +1685,7 @@ export class ClaudeAgentAdapter implements AapHandler {
     const live = st.live;
     if (!live) return;
     st.live = null;
+    this.refreshStopCaps(st);
     live.input.close();
     try {
       live.q.close();
@@ -1812,13 +1885,44 @@ export class ClaudeAgentAdapter implements AapHandler {
   async interrupt(params: { session_id: ID; slot_id?: ID }, _ctx: CallOptions): Promise<{ ok: true }> {
     const st = this.state(params.session_id);
     if (params.slot_id) {
-      const taskId = [...st.taskSlots.entries()].find(([, slot]) => slot === params.slot_id)?.[0];
-      if (!taskId || !st.live) throw new AapError("not_found", `No running task for slot ${params.slot_id}`);
+      const taskId = this.taskIdForSlot(st, params.slot_id);
+      if (!taskId || !st.live || typeof st.live.q.stopTask !== "function") {
+        throw new AapError("not_found", `No running task for slot ${params.slot_id}`);
+      }
       await st.live.q.stopTask(taskId);
       return { ok: true };
     }
     await this.interruptAndWait(st);
     return { ok: true };
+  }
+
+  /** The task behind a slot: by slot id, by the task id itself, or by the task a slot recorded. */
+  protected taskIdForSlot(st: SessionState, slotId: ID): string | undefined {
+    const slotOf = (id: ID | undefined): SlotSummary | undefined =>
+      id === undefined ? undefined : st.slots.get(id) ?? st.logSlots.get(id);
+    const ended = (slot: SlotSummary | undefined): boolean =>
+      slot !== undefined && (slot.status === "completed" || slot.status === "failed" || slot.status === "cancelled");
+    // A finished task has nothing left to stop, however its id is reached.
+    if (ended(slotOf(slotId))) return undefined;
+    const bySlot = [...st.taskSlots.entries()].find(([, slot]) => slot === slotId)?.[0];
+    if (bySlot) return bySlot;
+    if (st.taskSlots.has(slotId)) return ended(slotOf(st.taskSlots.get(slotId))) ? undefined : slotId;
+    const recorded = slotOf(slotId)?.ext?.["claude/task_id"];
+    return typeof recorded === "string" && recorded ? recorded : undefined;
+  }
+
+  /** Per-task stop is only offered while a live process can take a `stop_task` request. */
+  protected stopTaskCap(st: SessionState): ReturnType<typeof cap> {
+    return cap(true, typeof st.live?.q.stopTask === "function");
+  }
+
+  /** Slot stop capabilities follow the live process: re-read them when one opens or goes away. */
+  protected refreshStopCaps(st: SessionState): void {
+    const interrupt = this.stopTaskCap(st);
+    const open = (status: SlotSummary["status"]): boolean => status === "running" || status === "waiting_interaction";
+    for (const [slotId, slot] of st.slots) if (open(slot.status)) this.patchSlot(st, slotId, { capabilities: { interrupt } });
+    for (const [slotId, slot] of st.logSlots) if (open(slot.status)) this.patchLog(st, slotId, { capabilities: { interrupt } });
+    this.syncHeader(st);
   }
 
   protected async interruptAndWait(st: SessionState): Promise<void> {
@@ -2028,7 +2132,7 @@ export class ClaudeAgentAdapter implements AapHandler {
       };
       this.flush(st);
       this.cancelEndTurnTimer(st);
-      this.pending.set(id, { sessionId: st.id, kind, input, suggestions, resolve: settle });
+      this.pending.set(id, { sessionId: st.id, kind, input, suggestions, toolUseId: opts.toolUseID, resolve: settle });
       if (opts.signal.aborted) return onAbort();
       opts.signal.addEventListener("abort", onAbort, { once: true });
       this.engine.putInteraction(st.id, interaction);
@@ -2059,6 +2163,23 @@ export class ClaudeAgentAdapter implements AapHandler {
     } catch {
       // No plan slot.
     }
+  }
+
+  /**
+   * Keeps the answered question on its tool item, so the answer survives the runtime's own `tool_result` text and a
+   * reloaded conversation still shows what was chosen. A declined question is recorded as declined, without answers.
+   */
+  protected recordQuestionOutcome(st: SessionState, toolUseId: string | undefined, questions: unknown[], answers?: Record<string, string>): void {
+    const ref = toolUseId ? st.tools.get(toolUseId) : undefined;
+    if (!ref) return;
+    ref.item = {
+      ...ref.item,
+      output: {
+        questions,
+        ...(answers ? { answers } : { declined: true }),
+      },
+    };
+    this.upsert(st, ref.target, ref.item);
   }
 
   protected onElicitation(
@@ -2220,18 +2341,32 @@ export class ClaudeAgentAdapter implements AapHandler {
     let nextMode: PermissionMode | undefined;
 
     if (pending.kind === "question") {
+      const questions = Array.isArray(pending.input.questions) ? pending.input.questions : [];
       if (params.action_id === "decline") {
         result = { behavior: "deny", message: "The user chose not to answer these questions." };
+        this.recordQuestionOutcome(st, pending.toolUseId, questions, undefined);
       } else {
         const values = isRec(params.input) ? params.input : {};
-        const questions = Array.isArray(pending.input.questions) ? pending.input.questions : [];
+        // Fields this form does not know are ignored, not rejected: a newer client may send more than this adapter
+        // declares, and the protocol requires unknown optional fields to be tolerated.
         const answers: Record<string, string> = {};
         questions.forEach((q, idx) => {
           if (!isRec(q) || typeof q.question !== "string") return;
           const value = values[`q${idx}`];
-          answers[q.question] = Array.isArray(value) ? value.join(", ") : typeof value === "string" ? value : "";
+          const parts = Array.isArray(value) ? value : [value];
+          const chosen = parts
+            .filter((v): v is string => typeof v === "string")
+            .map((v) => v.trim())
+            .filter(Boolean);
+          // A skipped question is left out of the answers, never answered with an empty string.
+          if (chosen.length === 0) return;
+          answers[q.question] = chosen.join(", ");
         });
+        if (questions.length > 0 && Object.keys(answers).length === 0) {
+          throw new AapError("invalid_argument", "No question was answered");
+        }
         result = { behavior: "allow", updatedInput: { ...pending.input, answers } };
+        this.recordQuestionOutcome(st, pending.toolUseId, questions, answers);
       }
     } else if (pending.kind === "plan") {
       if (params.action_id === "revise") {
@@ -2387,10 +2522,11 @@ export class ClaudeAgentAdapter implements AapHandler {
     for (const acc of st.blocks.values()) {
       if (!acc.dirty) continue;
       acc.dirty = false;
+      const ext = blockOrderExt(acc.native && acc.messageId ? acc.messageId : undefined, acc.blockIndex);
       if (acc.type === "text") {
-        this.upsert(st, acc.target, { id: acc.itemId, seq: acc.seq, type: "message", parts: [{ type: "text", text: acc.text }] });
+        this.upsert(st, acc.target, { id: acc.itemId, seq: acc.seq, type: "message", parts: [{ type: "text", text: acc.text }], ext });
       } else if (acc.type === "thinking") {
-        this.upsert(st, acc.target, { id: acc.itemId, seq: acc.seq, type: "thinking", text: acc.text });
+        this.upsert(st, acc.target, { id: acc.itemId, seq: acc.seq, type: "thinking", text: acc.text, ext });
       }
     }
   }
@@ -2462,9 +2598,23 @@ export class ClaudeAgentAdapter implements AapHandler {
     const key = parent ?? "";
     if (event.type === "message_start") {
       if (!parent) this.cancelEndTurnTimer(st);
-      const id = isRec(event.message) && typeof event.message.id === "string" ? event.message.id : randomUUID();
+      const apiId = isRec(event.message) && typeof event.message.id === "string" && event.message.id ? event.message.id : undefined;
+      const id = apiId ?? randomUUID();
       st.currentMessage.set(key, id);
       st.streamed.add(id);
+      if (apiId) {
+        st.nativeMessageIds.add(id);
+        // An id only matters while its message streams; keep the newest few hundred so a long session cannot grow
+        // this set without bound.
+        if (st.nativeMessageIds.size > 512) {
+          let drop = st.nativeMessageIds.size - 256;
+          for (const old of st.nativeMessageIds) {
+            if (drop <= 0) break;
+            st.nativeMessageIds.delete(old);
+            drop -= 1;
+          }
+        }
+      }
       if (!parent) {
         st.messageStopReason.delete(id);
         const uuids = envelope ? this.extractMessageUuids(envelope) : [];
@@ -2492,10 +2642,25 @@ export class ClaudeAgentAdapter implements AapHandler {
       const block = event.content_block;
       if (block.type !== "text" && block.type !== "thinking" && block.type !== "tool_use") return;
       const target = this.target(st, parent);
+      // The stream names each block's absolute index in the message, so the ordering fields are authoritative here.
+      const native = st.nativeMessageIds.has(messageId);
+      const orderExt = blockOrderExt(native ? messageId : undefined, event.index);
       if (block.type === "tool_use" && typeof block.id === "string" && typeof block.name === "string") {
         if (!parent) this.cancelEndTurnTimer(st);
-        const ref = this.upsertTool(st, target, block.id, block.name, undefined, "pending");
-        st.blocks.set(blockKey, { target, itemId: block.id, seq: ref.item.seq, type: "tool", text: "", json: "", name: block.name, dirty: false });
+        const ref = this.upsertTool(st, target, block.id, block.name, undefined, "pending", orderExt);
+        st.blocks.set(blockKey, {
+          target,
+          itemId: block.id,
+          seq: ref.item.seq,
+          type: "tool",
+          text: "",
+          json: "",
+          name: block.name,
+          dirty: false,
+          messageId,
+          blockIndex: event.index,
+          native,
+        });
         return;
       }
       if (block.type === "tool_use") return;
@@ -2507,6 +2672,9 @@ export class ClaudeAgentAdapter implements AapHandler {
         text: "",
         json: "",
         dirty: false,
+        messageId,
+        blockIndex: event.index,
+        native,
       });
       return;
     }
@@ -2538,7 +2706,17 @@ export class ClaudeAgentAdapter implements AapHandler {
         } catch {
           input = undefined;
         }
-        if (input !== undefined) this.upsertTool(st, acc.target, acc.itemId, acc.name, input, "in_progress");
+        if (input !== undefined) {
+          this.upsertTool(
+            st,
+            acc.target,
+            acc.itemId,
+            acc.name,
+            input,
+            "in_progress",
+            blockOrderExt(acc.native && acc.messageId ? acc.messageId : undefined, acc.blockIndex),
+          );
+        }
       } else this.flush(st);
       st.blocks.delete(blockKey);
     }
@@ -2551,13 +2729,17 @@ export class ClaudeAgentAdapter implements AapHandler {
     name: string,
     input: unknown,
     status: ToolItem["status"],
+    ext?: Record<string, unknown>,
   ): ToolRef {
     const existing = st.tools.get(id);
     const done = existing && (existing.item.status === "completed" || existing.item.status === "failed");
     const seq = existing?.item.seq ?? this.nextSeq(st, target);
     const effectiveInput = input ?? existing?.item.input;
     const item: ToolItem = {
-      ...buildToolItem(id, seq, name, effectiveInput, done ? existing.item.status : status),
+      ...buildToolItem(id, seq, name, effectiveInput, done ? existing.item.status : status, {
+        ...(existing?.item.ext ?? {}),
+        ...(ext ?? {}),
+      }),
       ...(existing?.item.output !== undefined ? { output: existing.item.output } : {}),
     };
     const ref: ToolRef = { target: existing?.target ?? target, name, item };
@@ -2602,22 +2784,32 @@ export class ClaudeAgentAdapter implements AapHandler {
     }
     const target = this.target(st, parent);
     this.flush(st);
+    // The message body is the assembled content, so each block's position in it is its absolute index.
+    const orderExt = (idx: number): Record<string, unknown> => blockOrderExt(messageId, idx);
+    const idBase = messageId ?? uuid;
     content.forEach((block, idx) => {
       if (!isRec(block)) return;
       if (block.type === "tool_use" && typeof block.id === "string" && typeof block.name === "string") {
         if (!parent) this.cancelEndTurnTimer(st);
-        this.upsertTool(st, target, block.id, block.name, block.input ?? {}, "in_progress");
+        this.upsertTool(st, target, block.id, block.name, block.input ?? {}, "in_progress", orderExt(idx));
       } else if (streamed) {
         return;
       } else if (block.type === "text" && typeof block.text === "string" && block.text.trim()) {
         this.upsert(st, target, {
-          id: `m_${uuid}_${idx}`,
+          id: `m_${idBase}_${idx}`,
           seq: this.nextSeq(st, target),
           type: "message",
           parts: [{ type: "text", text: block.text }],
+          ext: orderExt(idx),
         });
       } else if (block.type === "thinking" && typeof block.thinking === "string" && block.thinking.trim()) {
-        this.upsert(st, target, { id: `th_${uuid}_${idx}`, seq: this.nextSeq(st, target), type: "thinking", text: block.thinking });
+        this.upsert(st, target, {
+          id: `th_${idBase}_${idx}`,
+          seq: this.nextSeq(st, target),
+          type: "thinking",
+          text: block.thinking,
+          ext: orderExt(idx),
+        });
       }
     });
     if (!parent && st.turn) st.lastUuid.set(st.turn.id, uuid);
@@ -2654,13 +2846,25 @@ export class ClaudeAgentAdapter implements AapHandler {
     }
     let sawToolResult = false;
     if (Array.isArray(content)) {
+      const toolResults = content.filter((block) => isRec(block) && block.type === "tool_result");
+      // The runtime attaches one structured output per user message; it names a single tool_result unambiguously.
+      const structured = toolResults.length === 1 ? m.tool_use_result : undefined;
       for (const block of content) {
         if (!isRec(block) || block.type !== "tool_result" || typeof block.tool_use_id !== "string") continue;
         sawToolResult = true;
         const ref = st.tools.get(block.tool_use_id);
         if (!ref) continue;
         const output = toolResultText(block.content);
-        ref.item = { ...ref.item, status: block.is_error === true ? "failed" : "completed", ...(output ? { output } : {}) };
+        const recorded = isRec(ref.item.output) && Array.isArray((ref.item.output as Record<string, unknown>).questions)
+          ? (ref.item.output as Record<string, unknown>)
+          : undefined;
+        const hasOutcome = (value: unknown): boolean => isRec(value) && (isRec(value.answers) || value.declined === true);
+        let next = applyToolResult(ref.item, structured, output, block.is_error !== true);
+        if (recorded && !hasOutcome(next.output)) {
+          // The question was answered or declined through this adapter: keep that record and add the runtime's text.
+          next = { ...next, output: { ...recorded, ...(output ? { text: output } : {}) } };
+        }
+        ref.item = next;
         this.upsert(st, ref.target, ref.item);
         const slotId = st.toolSlots.get(block.tool_use_id);
         if (slotId && !st.background.has(slotId)) this.finishSlot(st, slotId, block.is_error === true ? "failed" : "completed");
@@ -2753,7 +2957,7 @@ export class ClaudeAgentAdapter implements AapHandler {
           const parentSlot = typeof m.parent_task_id === "string" ? st.taskSlots.get(m.parent_task_id) : undefined;
           this.patchSlot(st, slotId, {
             title: description,
-            capabilities: { interrupt: cap(true, true) },
+            capabilities: { interrupt: this.stopTaskCap(st) },
             ext: {
               "claude/task_id": m.task_id,
               ...(typeof m.subagent_type === "string" ? { "claude/subagent_type": m.subagent_type } : {}),
@@ -2772,7 +2976,7 @@ export class ClaudeAgentAdapter implements AapHandler {
           status: "running",
           ...(st.turn ? { parent_turn_id: st.turn.id } : {}),
           ...(toolUseId ? { parent_item_id: toolUseId } : {}),
-          capabilities: { interrupt: cap(true, true) },
+          capabilities: { interrupt: this.stopTaskCap(st) },
           updated_at: now,
           ext: { "claude/task_id": m.task_id },
         };
@@ -2836,9 +3040,11 @@ export class ClaudeAgentAdapter implements AapHandler {
       title: title ?? call?.description ?? "Subagent",
       status: "running",
       ...(st.turn && !parentTool?.target.slotId ? { parent_turn_id: st.turn.id } : {}),
-      ...(parentTool ? { parent_item_id: toolUseId } : {}),
       updated_at: now,
       ext: {
+        // The dispatching tool call is a link, not a parent card: a top-level subagent is never nested under it.
+        // The reference stays available under its own key so a client can still find the call that started it.
+        ...(parentTool ? { "claude/dispatch_item_id": toolUseId } : {}),
         ...(call?.subagentType ? { "claude/subagent_type": call.subagentType } : {}),
         ...(parentTool?.target.slotId ? { "claude/parent_slot_id": parentTool.target.slotId } : {}),
       },
@@ -2870,6 +3076,8 @@ export class ClaudeAgentAdapter implements AapHandler {
   protected finishSlot(st: SessionState, slotId: ID, status: "completed" | "failed" | "cancelled", summary?: string): void {
     const cur = st.slots.get(slotId);
     if (!cur || cur.status === "completed" || cur.status === "failed" || cur.status === "cancelled") return;
+    // A background task that reached its end is no longer a task to spare on interrupt.
+    st.background.delete(slotId);
     this.flush(st);
     const { capabilities: _drop, ...rest } = cur;
     st.slots.set(slotId, rest);
@@ -3102,7 +3310,11 @@ export class ClaudeAgentAdapter implements AapHandler {
         status,
         ended_at: new Date().toISOString(),
         ...(status === "error" && error ? { error } : {}),
-        ext: { ...(turn.ext ?? {}), ...(last ? { "claude/last_uuid": last } : {}) },
+        ext: {
+          ...(turn.ext ?? {}),
+          ...(last ? { "claude/last_uuid": last } : {}),
+          ...(status === "interrupted" ? { "claude/interrupted": true } : {}),
+        },
       };
       this.engine.upsertTurn(st.id, next);
     }
