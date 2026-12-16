@@ -405,8 +405,14 @@ function storedContextUsageFromTranscript(raw: unknown, measuredAt?: string): Co
   if (!isRec(raw)) return undefined;
   const parsed = ContextUsageSchema.safeParse(raw);
   if (!parsed.success) return undefined;
+  // Transcript /context records name the window raw_max_tokens; normalize it
+  // to max_tokens so cached reports keep the same ring fraction as live ones.
+  const rawMax = typeof raw.raw_max_tokens === "number" && Number.isFinite(raw.raw_max_tokens) && raw.raw_max_tokens > 0
+    ? Math.round(raw.raw_max_tokens)
+    : undefined;
   return {
     ...parsed.data,
+    ...(parsed.data.max_tokens === undefined && rawMax !== undefined ? { max_tokens: rawMax } : {}),
     detail: "full",
     source: "runtime.cache",
     ...(measuredAt ? { measured_at: measuredAt } : {}),
