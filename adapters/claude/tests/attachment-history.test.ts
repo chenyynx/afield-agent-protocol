@@ -263,6 +263,55 @@ describe("Claude adapter attachment history", () => {
     assert.deepEqual(last.parts, [{ type: "text", text: "progress" }]);
   });
 
+  it("hides meta skill prompts and local slash command records", () => {
+    assert.equal(
+      userTextToParts("Base directory for this skill: /tmp/skills/demo\n\n# Demo skill"),
+      null,
+    );
+    assert.equal(
+      userTextToParts("<command-name>/model</command-name>\n<command-message>model</command-message>\n<command-args>claude-router</command-args>"),
+      null,
+    );
+
+    const at = "2026-12-15T00:00:00.000Z";
+    const messages: HistoryMessage[] = [
+      {
+        type: "user",
+        uuid: "u-meta",
+        parent_tool_use_id: null,
+        isMeta: true,
+        message: { role: "user", content: "Base directory for this skill: /tmp/skills/demo\n\n# Demo skill" },
+      },
+      {
+        type: "user",
+        uuid: "u-cmd",
+        parent_tool_use_id: null,
+        message: {
+          role: "user",
+          content: "<command-name>/model</command-name>\n<command-message>model</command-message>\n<command-args>claude-router</command-args>",
+        },
+      },
+      {
+        type: "user",
+        uuid: "u-real",
+        parent_tool_use_id: null,
+        message: { role: "user", content: "在吗" },
+      },
+      {
+        type: "assistant",
+        uuid: "a1",
+        parent_tool_use_id: null,
+        message: { role: "assistant", content: [{ type: "text", text: "在的" }] },
+      },
+    ];
+    const built = buildHistory(messages, at);
+    assert.equal(built.turns.length, 1);
+    assert.deepEqual(built.turns[0]!.items.map((item) => item.type), ["user", "message"]);
+    const user = built.turns[0]!.items[0]!;
+    assert.ok(user.type === "user");
+    assert.deepEqual(user.parts, [{ type: "text", text: "在吗" }]);
+  });
+
   it("does not reorder an answer that already follows its tool steps", () => {
     const at = "2026-12-15T00:00:00.000Z";
     const messages: HistoryMessage[] = [

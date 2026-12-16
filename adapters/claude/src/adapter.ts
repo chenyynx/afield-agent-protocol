@@ -330,6 +330,8 @@ interface TranscriptRecord {
   logicalParentUuid?: string | null;
   isSidechain?: boolean;
   isCompactSummary?: boolean;
+  isMeta?: boolean;
+  turnCompanion?: boolean;
   parent_tool_use_id?: string | null;
   message?: unknown;
   content?: unknown;
@@ -878,6 +880,9 @@ export class ClaudeAgentAdapter implements AapHandler {
       for (const rec of transcriptMessages(records)) {
         if (typeof rec.uuid !== "string" || seen.has(rec.uuid)) continue;
         seen.add(rec.uuid);
+        // Skill launches, local-command caveats, and other harness-inserted
+        // user records are marked `isMeta`; they are not conversation turns.
+        if (rec.isMeta === true) continue;
         if (rec.type === "system" && rec.subtype === "local_command") {
           out.push({
             type: "system",
