@@ -372,6 +372,64 @@ describe('ClaudeAgentAdapter — compaction', () => {
     );
   });
 
+  it('serves the last stored /context report when no live process exists', async () => {
+    const { h, projectDir } = await withConfig();
+    h.fake.addSession({ id: 's-ctx-stored', cwd: h.cwd, title: 'Stored Context', firstPrompt: 'hello', messages: [] });
+    const contextUsage = {
+      model: 'claude-sonnet-5-5',
+      total_tokens: 33953,
+      raw_max_tokens: 1000000,
+      percentage: 3,
+      categories: [
+        { name: 'System prompt', tokens: 1527, kind: 'used' },
+        { name: 'Free space', tokens: 933047, kind: 'free' },
+      ],
+      mcp_tools: [{ name: 'mcp__linear__create_issue', server_name: 'linear', tokens: 900 }],
+      memory_files: [{ path: '/tmp/CLAUDE.md', type: 'User', tokens: 320 }],
+      agents: [{ agent_type: 'reviewer', source: 'userSettings', tokens: 90 }],
+      skills: [{ name: 'commit', source: 'userSettings', plugin_name: 'core', tokens: 140 }],
+    };
+    writeFileSync(
+      path.join(projectDir, 's-ctx-stored.jsonl'),
+      record({ type: 'user', uuid: 'u-ctx', message: { role: 'user', content: 'hello' } }) +
+        record({
+          type: 'system',
+          subtype: 'local_command',
+          uuid: 'sys-ctx',
+          parentUuid: 'u-ctx',
+          timestamp: '2026-12-16T01:00:00.000Z',
+          content: '<local-command-stdout>## Context Usage\n\n**Tokens:** 34k / 1m (3%)</local-command-stdout>',
+          commandRun: { command: 'context', args: '' },
+          contextUsage,
+        }),
+    );
+    await h.adapter.getSession({ session_id: 's-ctx-stored' }, ctx);
+    const snap = await snapshot(h, 's-ctx-stored');
+    assert.equal(snap.turns.length, 1, 'hidden /context output adds no chat turn');
+    assert.ok(
+      !snap.turns.flatMap((t) => t.items).some((item) => JSON.stringify(item).includes('Context Usage')),
+      'hidden /context output is not in the timeline',
+    );
+
+    const usage = await h.adapter.getContextUsage({ session_id: 's-ctx-stored', detail: 'full' }, ctx);
+    assert.equal(usage.detail, 'full');
+    assert.equal(usage.source, 'runtime.cache');
+    assert.equal(usage.measured_at, '2026-12-16T01:00:00.000Z');
+    assert.equal(usage.model, 'claude-sonnet-5-5');
+    assert.equal(usage.total_tokens, 33953);
+    assert.equal(usage.max_tokens, undefined);
+    assert.equal(usage.percentage, 3);
+    assert.deepEqual(usage.categories, contextUsage.categories);
+    assert.deepEqual(usage.mcp_tools, contextUsage.mcp_tools);
+    assert.deepEqual(usage.memory_files, contextUsage.memory_files);
+    assert.deepEqual(usage.agents, contextUsage.agents);
+    assert.deepEqual(usage.skills, contextUsage.skills);
+    assert.ok(
+      h.fake.queries.every((q) => !q.calls.includes('getContextUsage:full')),
+      'stored /context report answers without starting a live query',
+    );
+  });
+
   it('reports the runtime context-window breakdown for summary and full requests', async () => {
     const h = await setup();
     h.fake.handler = async (q, user) => {
