@@ -155,4 +155,3 @@ describe('Claude adapter — line statistics', () => {
     assert.equal(toolLineStat('Bash', { command: 'ls' }, undefined, true), undefined);
   });
 });
-
