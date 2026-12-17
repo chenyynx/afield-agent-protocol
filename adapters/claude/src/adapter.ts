@@ -369,10 +369,29 @@ function isTimelineRecord(rec: TranscriptRecord): boolean {
   return rec.type === "user" || rec.type === "assistant" || (rec.type === "system" && rec.subtype === "local_command");
 }
 
+/** The API message id an assistant transcript record belongs to, when it carries one. */
+function assistantMessageID(rec: TranscriptRecord): string | undefined {
+  if (rec.type !== "assistant" || !isRec(rec.message)) return undefined;
+  return typeof rec.message.id === "string" && rec.message.id ? rec.message.id : undefined;
+}
+
+/** The content blocks of one record, when its message carries a block list. */
+function recordBlocks(rec: TranscriptRecord): Record<string, unknown>[] {
+  const body = isRec(rec.message) ? rec.message : {};
+  return Array.isArray(body.content) ? body.content.filter(isRec) : [];
+}
+
 /**
  * The conversation a transcript holds, oldest first. A compaction leaves a boundary whose `parentUuid` is empty and
  * whose `logicalParentUuid` leads back into the compacted part; following both crosses compactions that
  * `getSessionMessages` stops at, so the earlier part stays visible.
+ *
+ * The tip's `parentUuid` chain is not the whole conversation: Claude Code writes a message's blocks each as its own
+ * record, and the tool result of a parallel call's earlier block attaches to that block's record instead of the
+ * chain the last record continues. Those records look like side leaves, so the chain alone loses the block and its
+ * result (history showed the calls failed with no output, or dropped them). Walk the tip chain, then take back
+ * every block record of the messages on it (same `message.id`) and every `tool_result` answering a tool call those
+ * messages made. A rewind/fork branch carries its own message ids and tool calls, so it never rejoins.
  */
 function transcriptMessages(records: TranscriptRecord[]): TranscriptRecord[] {
   const byUuid = new Map<string, TranscriptRecord>();
@@ -385,15 +404,49 @@ function transcriptMessages(records: TranscriptRecord[]): TranscriptRecord[] {
       break;
     }
   }
-  const out: TranscriptRecord[] = [];
-  const seen = new Set<string>();
-  while (cur && typeof cur.uuid === "string" && !seen.has(cur.uuid)) {
-    seen.add(cur.uuid);
-    if (isTimelineRecord(cur)) out.push(cur);
+  const chain = new Set<string>();
+  while (cur && typeof cur.uuid === "string" && !chain.has(cur.uuid)) {
+    chain.add(cur.uuid);
     const next = cur.parentUuid ?? cur.logicalParentUuid;
     cur = typeof next === "string" ? byUuid.get(next) : undefined;
   }
-  return out.reverse();
+  // The API messages the chain holds: every record of one shares its message id, wherever it hangs.
+  const messageIDs = new Set<string>();
+  for (const rec of records) {
+    if (!isTimelineRecord(rec) || typeof rec.uuid !== "string" || !chain.has(rec.uuid)) continue;
+    const id = assistantMessageID(rec);
+    if (id) messageIDs.add(id);
+  }
+  const inMessages = (rec: TranscriptRecord): boolean => {
+    const id = assistantMessageID(rec);
+    return id !== undefined && messageIDs.has(id);
+  };
+  // Every tool call those messages made; a parallel batch's result may name any of them.
+  const toolUseIDs = new Set<string>();
+  for (const rec of records) {
+    if (!isTimelineRecord(rec) || !inMessages(rec)) continue;
+    for (const block of recordBlocks(rec)) {
+      if (block.type === "tool_use" && typeof block.id === "string") toolUseIDs.add(block.id);
+    }
+  }
+  const out: TranscriptRecord[] = [];
+  for (const rec of records) {
+    if (!isTimelineRecord(rec) || typeof rec.uuid !== "string") continue;
+    if (chain.has(rec.uuid) || inMessages(rec)) {
+      out.push(rec);
+      continue;
+    }
+    if (
+      rec.type === "user" &&
+      recordBlocks(rec).some(
+        (block) =>
+          block.type === "tool_result" && typeof block.tool_use_id === "string" && toolUseIDs.has(block.tool_use_id),
+      )
+    ) {
+      out.push(rec);
+    }
+  }
+  return out;
 }
 const TODO_SLOT = "todos";
 const PLAN_SLOT = "plan";
