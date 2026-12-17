@@ -5,6 +5,9 @@ First-party native AAP adapter for Claude Code, driven through the Claude Agent 
 - Sessions, timeline, tool calls, permission and question interactions, plan approval
 - Send / queue / steer / interrupt, fork, rewind (conversation and files), rename, delete
 - Model, effort and permission-mode selections
+- Optional model-driven session titles (`shouldAutoTitle`): an in-process `change_title` tool (empty / duplicate /
+  8s-throttle guards) whose accepted title is written through `renameSession` into Claude Code's transcript; the
+  call is auto-allowed and never appears on the timeline
 
 ```ts
 import { ClaudeAgentAdapter } from "@afield/aap-adapter-claude";

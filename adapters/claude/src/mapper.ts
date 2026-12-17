@@ -17,6 +17,7 @@ import { formatSlashCommandLine } from "@afield/aap/adapters";
 import type { ModelInfo } from "@anthropic-ai/claude-agent-sdk";
 
 import { toolLineStat } from "./diff-stats.js";
+import { isTitleToolName } from "./title-tool.js";
 
 type ModeTone = "accent" | "warning" | "danger";
 
@@ -733,6 +734,8 @@ export function buildHistory(messages: readonly HistoryMessage[], at: string): B
         } else if (b.type === "redacted_thinking") {
           cur.items.push({ id: `th_${idBase}_${idx}`, seq, type: "thinking", text: "", redacted: true, ext: orderExt });
         } else if (b.type === "tool_use" && typeof b.id === "string" && typeof b.name === "string") {
+          // The model-driven title tool is adapter plumbing: never a timeline row (its result finds no tool).
+          if (isTitleToolName(b.name)) return;
           const item = buildToolItem(b.id, seq, b.name, b.input, "failed", orderExt);
           tools.set(b.id, item);
           cur.items.push(item);

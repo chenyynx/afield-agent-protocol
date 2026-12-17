@@ -4,6 +4,8 @@ import { open, readFile, readdir, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
 
+import { z } from "zod";
+
 import {
   AAP_PROTOCOL_VERSION,
   AapError,
@@ -89,6 +91,15 @@ import {
   userTextToParts,
   type HistoryMessage,
 } from "./mapper.js";
+import {
+  TITLE_SERVER_NAME,
+  TITLE_SYSTEM_PROMPT,
+  TITLE_TOOL_DESCRIPTION,
+  TITLE_TOOL_NAME,
+  isTitleToolName,
+  shouldApplyModelTitle,
+  titleToolText,
+} from "./title-tool.js";
 
 /** The slice of the Claude Agent SDK the adapter uses; tests replace it with a fake. */
 export interface ClaudeSdk {
@@ -104,6 +115,9 @@ export interface ClaudeSdk {
   forkSession: typeof sdk.forkSession;
   listSubagents: typeof sdk.listSubagents;
   getSubagentMessages: typeof sdk.getSubagentMessages;
+  /** In-process MCP tool factory, used to register the model-driven `change_title` tool (absent on old SDKs). */
+  createSdkMcpServer?: typeof sdk.createSdkMcpServer;
+  tool?: typeof sdk.tool;
 }
 
 export interface ClaudeAdapterOptions {
@@ -129,6 +143,14 @@ export interface ClaudeAdapterOptions {
    */
   externalTranscriptPollMs?: number;
   sdk?: ClaudeSdk;
+  /**
+   * Hosts opt in to the model naming its session: when this returns true for a session, its live query gets the
+   * in-process `change_title` tool (and the system-prompt append that tells the model to call it). Rechecked when
+   * the tool is called, so a rename the host recorded in the meantime blocks the overwrite.
+   */
+  shouldAutoTitle?: (sessionId: ID) => boolean;
+  /** Clock seam for tests (title throttle); defaults to `Date.now`. */
+  now?: () => number;
 }
 
 /** Extensions that `@anthropic-ai/claude-agent-sdk` launches via Node instead of as a native binary. */
@@ -334,6 +356,8 @@ interface SessionState {
   idleTimer: NodeJS.Timeout | null;
   interruptTimer: NodeJS.Timeout | null;
   endTurnTimer: NodeJS.Timeout | null;
+  /** When the model last named this session (throttle for the `change_title` tool). */
+  titleChangedAt?: number;
 }
 
 const DEFAULT_TITLE = "New conversation";
@@ -1909,6 +1933,7 @@ export class ClaudeAgentAdapter implements AapHandler {
         prompt: input,
         options: {
           ...this.baseQueryOptions(st.cwd),
+          ...this.titleQueryOptions(st),
           abortController: abort,
           ...(st.exists ? { resume: st.nativeId ?? st.id } : { sessionId: st.id }),
           ...(st.exists && st.resumeAt ? { resumeSessionAt: st.resumeAt } : {}),
@@ -1939,6 +1964,65 @@ export class ClaudeAgentAdapter implements AapHandler {
       st.starting = null;
     });
     return st.starting;
+  }
+
+  /**
+   * The in-process `change_title` tool and its system-prompt append, when the host opted this session in and the
+   * installed SDK can register an in-process MCP server. All-or-nothing: without the tool factory neither the tool
+   * nor the prompt is injected, so the model is never pointed at a tool that cannot work.
+   */
+  protected titleQueryOptions(st: SessionState): Record<string, unknown> {
+    const createServer = this.sdk.createSdkMcpServer;
+    const makeTool = this.sdk.tool;
+    if (!this.options.shouldAutoTitle || !createServer || !makeTool) return {};
+    if (!this.options.shouldAutoTitle(st.id)) return {};
+    const server = createServer({
+      name: TITLE_SERVER_NAME,
+      version: "1.0.0",
+      tools: [
+        makeTool(TITLE_TOOL_NAME, TITLE_TOOL_DESCRIPTION, { title: z.string() }, (args) =>
+          this.applyModelTitle(st, args),
+        ),
+      ],
+    });
+    return {
+      mcpServers: { [TITLE_SERVER_NAME]: server },
+      systemPrompt: { type: "preset", preset: "claude_code", append: TITLE_SYSTEM_PROMPT },
+    };
+  }
+
+  /**
+   * Applies a `change_title` call: guards (empty → duplicate → throttle), the host's still-allowed check, then the
+   * official `renameSession` on every transcript of the chain and the session header update. A failure is reported
+   * to the model as text and leaves the local title untouched; the turn must never break.
+   */
+  protected async applyModelTitle(
+    st: SessionState,
+    args: { title?: unknown },
+  ): Promise<{ content: Array<{ type: "text"; text: string }> }> {
+    const title = typeof args?.title === "string" ? args.title.trim() : "";
+    const now = this.options.now?.() ?? Date.now();
+    const currentTitle = this.engine.getSession(st.id).title;
+    if (!this.options.shouldAutoTitle?.(st.id)) {
+      return titleToolText("This session is not titled automatically; nothing changed.");
+    }
+    if (!shouldApplyModelTitle(currentTitle, title, { lastChangeAt: st.titleChangedAt, now })) {
+      if (!title) return titleToolText("No title provided; nothing changed.");
+      if ((currentTitle ?? "").trim() === title) return titleToolText(`Title is already "${title}"; nothing changed.`);
+      return titleToolText("The title changed just now; skipping this update.");
+    }
+    if (st.exists) {
+      for (const nativeId of st.chain) {
+        try {
+          await this.sdk.renameSession(nativeId, title, { dir: st.cwd });
+        } catch (err) {
+          return titleToolText(`Setting the title failed: ${err instanceof Error ? err.message : String(err)}`);
+        }
+      }
+    }
+    st.titleChangedAt = now;
+    this.syncHeader(st, { title });
+    return titleToolText(`Title set to "${title}".`);
   }
 
   protected async pump(st: SessionState, live: LiveQuery): Promise<void> {
@@ -2315,6 +2399,9 @@ export class ClaudeAgentAdapter implements AapHandler {
     input: Record<string, unknown>,
     opts: Parameters<sdk.CanUseTool>[2],
   ): Promise<PermissionResult> {
+    // The adapter's own in-process title tool never asks the reader: it is hidden from the timeline and its only
+    // effect is the guarded rename above.
+    if (isTitleToolName(toolName)) return Promise.resolve({ behavior: "allow", updatedInput: input });
     return new Promise<PermissionResult>((resolve) => {
       const id = `int_${randomUUID()}`;
       const slotId = st.toolSlots.get(opts.toolUseID) ?? this.slotOfTool(st, opts.toolUseID);
@@ -2944,6 +3031,8 @@ export class ClaudeAgentAdapter implements AapHandler {
       const native = st.nativeMessageIds.has(messageId);
       const orderExt = blockOrderExt(native ? messageId : undefined, event.index);
       if (block.type === "tool_use" && typeof block.id === "string" && typeof block.name === "string") {
+        // The model-driven title tool is adapter plumbing: never a timeline row.
+        if (isTitleToolName(block.name)) return;
         if (!parent) this.cancelEndTurnTimer(st);
         const ref = this.upsertTool(st, target, block.id, block.name, undefined, "pending", orderExt);
         st.blocks.set(blockKey, {
@@ -3088,6 +3177,8 @@ export class ClaudeAgentAdapter implements AapHandler {
     content.forEach((block, idx) => {
       if (!isRec(block)) return;
       if (block.type === "tool_use" && typeof block.id === "string" && typeof block.name === "string") {
+        // The model-driven title tool is adapter plumbing: never a timeline row.
+        if (isTitleToolName(block.name)) return;
         if (!parent) this.cancelEndTurnTimer(st);
         this.upsertTool(st, target, block.id, block.name, block.input ?? {}, "in_progress", orderExt(idx));
       } else if (streamed) {
