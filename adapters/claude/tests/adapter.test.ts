@@ -571,6 +571,74 @@ describe('ClaudeAgentAdapter — compaction', () => {
   });
 });
 
+describe('ClaudeAgentAdapter — parallel tool call history', () => {
+  const record = (value: Record<string, unknown>): string => `${JSON.stringify(value)}\n`;
+  async function withConfig(): Promise<{ h: Harness; projectDir: string }> {
+    const configRoot = realpathSync(mkdtempSync(path.join(os.tmpdir(), 'claude-config-')));
+    cleanups.push(() => rmSync(configRoot, { recursive: true, force: true }));
+    const h = await setup({ claudeConfigDir: configRoot });
+    const projectDir = path.join(configRoot, 'projects', '-project');
+    mkdirSync(projectDir, { recursive: true });
+    return { h, projectDir };
+  }
+
+  it('keeps the split block records and the results hanging off their own tool calls', async () => {
+    const { h, projectDir } = await withConfig();
+    const createdAt = Date.now() - 60_000;
+    h.fake.addSession({ id: 's-par', cwd: h.cwd, title: 'Parallel', createdAt, modified: createdAt + 1_000, firstPrompt: 'run both', messages: [] });
+    // Claude Code writes each block of one assistant message as its own record and attaches each parallel call's
+    // result to that call's block record; the file continues from the last tool_result, so the other blocks and
+    // their results look like side leaves of the parentUuid chain.
+    writeFileSync(
+      path.join(projectDir, 's-par.jsonl'),
+      record({ type: 'user', uuid: 'u1', message: { role: 'user', content: 'run both' }, timestamp: '2026-12-16T01:00:00.000Z' }) +
+        record({ type: 'assistant', uuid: 'a0t', parentUuid: 'u1', message: { id: 'msg_1', content: [{ type: 'text', text: 'running both' }] }, timestamp: '2026-12-16T01:00:01.000Z' }) +
+        record({ type: 'assistant', uuid: 'a0', parentUuid: 'a0t', message: { id: 'msg_1', content: [{ type: 'tool_use', id: 'c0', name: 'Bash', input: { command: 'echo one' } }] }, timestamp: '2026-12-16T01:00:02.000Z' }) +
+        record({ type: 'assistant', uuid: 'a1', parentUuid: 'a0', message: { id: 'msg_1', content: [{ type: 'tool_use', id: 'c1', name: 'Bash', input: { command: 'echo two' } }] }, timestamp: '2026-12-16T01:00:02.100Z' }) +
+        record({ type: 'user', uuid: 'r1', parentUuid: 'a1', message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'c1', content: 'two' }] }, timestamp: '2026-12-16T01:00:03.000Z' }) +
+        record({ type: 'user', uuid: 'r0', parentUuid: 'a0', message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'c0', content: 'one' }] }, timestamp: '2026-12-16T01:00:04.000Z' }) +
+        record({ type: 'assistant', uuid: 'a2', parentUuid: 'r0', message: { id: 'msg_2', content: [{ type: 'text', text: 'done' }] }, timestamp: '2026-12-16T01:00:05.000Z' }),
+    );
+    await h.adapter.getSession({ session_id: 's-par' }, ctx);
+    const snap = await h.adapter.getSnapshot({ session_id: 's-par' }, ctx);
+    const items = snap.turns.flatMap((t) => t.items);
+    const tools = items.filter((i) => i.type === 'tool');
+    assert.deepEqual(tools.map((t) => t.id).sort(), ['c0', 'c1'], 'both parallel calls stay in the history');
+    for (const tool of tools) {
+      if (tool.type !== 'tool') continue;
+      assert.equal(tool.status, 'completed', `${tool.id} got its own result`);
+    }
+    assert.equal(tools.find((t) => t.id === 'c0')?.output, 'one');
+    assert.equal(tools.find((t) => t.id === 'c1')?.output, 'two');
+    const texts = items.flatMap((i) => (i.type === 'message' ? i.parts.flatMap((p) => (p.type === 'text' ? [p.text] : [])) : []));
+    assert.ok(texts.includes('running both'), 'the message text block written as its own record stays');
+    assert.ok(texts.includes('done'));
+  });
+
+  it('does not revive an abandoned branch after a rewind', async () => {
+    const { h, projectDir } = await withConfig();
+    const createdAt = Date.now() - 60_000;
+    h.fake.addSession({ id: 's-rew', cwd: h.cwd, title: 'Rewound', createdAt, modified: createdAt + 1_000, firstPrompt: 'first', messages: [] });
+    writeFileSync(
+      path.join(projectDir, 's-rew.jsonl'),
+      record({ type: 'user', uuid: 'u1', message: { role: 'user', content: 'first' }, timestamp: '2026-12-16T01:00:00.000Z' }) +
+        record({ type: 'assistant', uuid: 'a_old', parentUuid: 'u1', message: { id: 'msg_old', content: [{ type: 'tool_use', id: 't_old', name: 'Bash', input: { command: 'echo old' } }] }, timestamp: '2026-12-16T01:00:01.000Z' }) +
+        record({ type: 'user', uuid: 'r_old', parentUuid: 'a_old', message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 't_old', content: 'old output' }] }, timestamp: '2026-12-16T01:00:02.000Z' }) +
+        record({ type: 'assistant', uuid: 'a_old_done', parentUuid: 'r_old', message: { id: 'msg_old_done', content: [{ type: 'text', text: 'old answer' }] }, timestamp: '2026-12-16T01:00:03.000Z' }) +
+        record({ type: 'user', uuid: 'u2', parentUuid: 'u1', message: { role: 'user', content: 'start over' }, timestamp: '2026-12-16T01:00:10.000Z' }) +
+        record({ type: 'assistant', uuid: 'a_new', parentUuid: 'u2', message: { id: 'msg_new', content: [{ type: 'text', text: 'new answer' }] }, timestamp: '2026-12-16T01:00:11.000Z' }),
+    );
+    await h.adapter.getSession({ session_id: 's-rew' }, ctx);
+    const snap = await h.adapter.getSnapshot({ session_id: 's-rew' }, ctx);
+    const items = snap.turns.flatMap((t) => t.items);
+    assert.ok(!items.some((i) => i.type === 'tool' && i.id === 't_old'), 'the rewound call stays out of the history');
+    const texts = items.flatMap((i) => (i.type === 'message' ? i.parts.flatMap((p) => (p.type === 'text' ? [p.text] : [])) : []));
+    assert.ok(!texts.includes('old answer'));
+    assert.ok(texts.includes('new answer'));
+    assert.ok(!texts.includes('old output'));
+  });
+});
+
 describe('ClaudeAgentAdapter — interactions', () => {
   type CanUse = (name: string, input: Record<string, unknown>, opts: Record<string, unknown>) => Promise<{ behavior: string; [k: string]: unknown }>;
 
