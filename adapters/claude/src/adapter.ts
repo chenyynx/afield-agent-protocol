@@ -506,6 +506,22 @@ function abortableDelay(ms: number, signal: AbortSignal): Promise<void> {
   });
 }
 
+/** Whether two hydrated subagent slots describe the same run state (the timestamp is not part of it). */
+function sameSlotSummary(a: TimelineSlot, b: TimelineSlot): boolean {
+  return (
+    a.id === b.id &&
+    a.kind === b.kind &&
+    a.role === b.role &&
+    a.title === b.title &&
+    a.status === b.status &&
+    (a.summary ?? "") === (b.summary ?? "") &&
+    (a.parent_turn_id ?? "") === (b.parent_turn_id ?? "") &&
+    (a.parent_item_id ?? "") === (b.parent_item_id ?? "") &&
+    JSON.stringify(a.ext ?? {}) === JSON.stringify(b.ext ?? {}) &&
+    JSON.stringify(a.capabilities ?? {}) === JSON.stringify(b.capabilities ?? {})
+  );
+}
+
 function clip(text: string, max: number): string {
   const one = text.replace(/\s+/gu, " ").trim();
   return one.length > max ? `${one.slice(0, max - 1)}…` : one;
@@ -1266,7 +1282,15 @@ export class ClaudeAgentAdapter implements AapHandler {
     const newest = built.turns[built.turns.length - 1];
     const newestAt = newest?.ended_at || newest?.started_at || "";
     this.syncHeader(st, options.keepEpoch && newestAt ? { updated_at: newestAt } : {});
-    for (const slot of this.engine.getSnapshot(st.id, 0).slots) this.engine.deleteSlot(st.id, slot.id);
+    // A reload for another client's live watchers must not drop the slots it
+    // keeps: `resetTimelineEpoch` pushes a snapshot to every watcher, and that
+    // snapshot has to name the slots (an empty list would briefly turn every
+    // subagent card back into a bare tool row). Diff instead of wipe-and-add.
+    const previousSlots = options.keepEpoch ? new Map(st.slots) : undefined;
+    const previousSnapshot = options.keepEpoch ? this.engine.getSnapshot(st.id, 0) : undefined;
+    if (!options.keepEpoch) {
+      for (const slot of this.engine.getSnapshot(st.id, 0).slots) this.engine.deleteSlot(st.id, slot.id);
+    }
     st.slots.clear();
     st.toolSlots.clear();
     st.lastUuid.clear();
@@ -1275,15 +1299,15 @@ export class ClaudeAgentAdapter implements AapHandler {
       const last = isRec(turn.ext) && typeof turn.ext["claude/last_uuid"] === "string" ? turn.ext["claude/last_uuid"] : undefined;
       if (last) st.lastUuid.set(turn.id, last);
     }
-    const epoch = options.keepEpoch ? this.engine.getSnapshot(st.id, 0).epoch : undefined;
-    if (epoch) this.engine.resetTimelineEpoch(st.id, built.turns, epoch);
-    else this.engine.resetTimelineEpoch(st.id, built.turns);
+    const epoch = previousSnapshot?.epoch;
     const now = options.keepEpoch && newestAt ? newestAt : session.updated_at;
+    // Slots first so the pushed snapshot already carries them.
     if (built.todos && built.todos.length > 0) {
       this.engine.upsertChecklistSlot(
         st.id,
         { id: TODO_SLOT, kind: "checklist", role: "plan", title: "Todos", status: "ready", updated_at: now },
         built.todos,
+        previousSnapshot?.slots.some((slot) => slot.id === TODO_SLOT) ? { silent: true } : undefined,
       );
     }
     if (built.plan) {
@@ -1294,13 +1318,24 @@ export class ClaudeAgentAdapter implements AapHandler {
         built.plan,
       );
     }
-    await this.hydrateSubagents(st, built.agentCalls, now).catch(() => undefined);
+    await this.hydrateSubagents(st, built.agentCalls, now, previousSlots).catch(() => undefined);
+    if (epoch) this.engine.resetTimelineEpoch(st.id, built.turns, epoch);
+    else this.engine.resetTimelineEpoch(st.id, built.turns);
+    if (previousSnapshot) {
+      const kept = new Set<string>(st.slots.keys());
+      if (built.todos && built.todos.length > 0) kept.add(TODO_SLOT);
+      if (built.plan) kept.add(PLAN_SLOT);
+      for (const slot of previousSnapshot.slots) {
+        if (!kept.has(slot.id)) this.engine.deleteSlot(st.id, slot.id);
+      }
+    }
   }
 
   protected async hydrateSubagents(
     st: SessionState,
     calls: ReturnType<typeof buildHistory>["agentCalls"],
     at: string,
+    keepExisting?: Map<ID, TimelineSlot>,
   ): Promise<void> {
     if (calls.size === 0) return;
     const agentIds = (await this.sdk.listSubagents(st.id, { dir: st.cwd })).slice(0, 40);
@@ -1334,8 +1369,16 @@ export class ClaudeAgentAdapter implements AapHandler {
           ...(match?.[1].subagentType ? { "claude/subagent_type": match[1].subagentType } : {}),
         },
       };
-      this.engine.upsertTimelineSlot(st.id, summary);
-      st.slots.set(slotId, summary);
+      // While following another client's transcript, an unchanged slot is
+      // kept as-is: re-upserting it would broadcast a slot event on every
+      // transcript tick for no change.
+      const previous = keepExisting?.get(slotId);
+      if (previous && sameSlotSummary(previous, summary)) {
+        st.slots.set(slotId, previous);
+      } else {
+        this.engine.upsertTimelineSlot(st.id, summary);
+        st.slots.set(slotId, summary);
+      }
       // A subagent is one continuous run: fold whatever turns the transcript split into, into one.
       const items = built.turns.flatMap((t) => t.items).map((it, seq) => ({ ...it, seq }));
       this.engine.upsertTurn(

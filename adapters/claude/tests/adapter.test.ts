@@ -1277,19 +1277,28 @@ describe('ClaudeAgentAdapter — watched sessions another client drives', () => 
     writeFileSync(
       file,
       record({ type: 'user', uuid: 'u1', message: { role: 'user', content: 'one' } }) +
-        record({ type: 'assistant', uuid: 'a1', parentUuid: 'u1', message: { id: 'm1', content: [{ type: 'text', text: 'first' }] } }),
+        record({
+          type: 'assistant',
+          uuid: 'a1',
+          parentUuid: 'u1',
+          message: { id: 'm1', content: [{ type: 'tool_use', id: 'tw1', name: 'TodoWrite', input: { todos: [{ content: 'task', status: 'in_progress' }] } }] },
+        }),
     );
     await h.adapter.getSession({ session_id: 's-ext' }, ctx);
     const ac = new AbortController();
     const seen: Snapshot[] = [];
+    const watchedTypes: string[] = [];
     const consuming = (async () => {
       for await (const event of h.adapter.watchSession({ session_id: 's-ext', max_turns: 10 }, { signal: ac.signal })) {
+        watchedTypes.push(event.type);
         if (event.type === 'snapshot' && event.snapshot) seen.push(event.snapshot);
       }
     })();
     await waitFor(() => seen.length, (n) => n >= 1, 'initial snapshot');
     const first = seen[0]!;
     assert.equal(first.turns.length, 1);
+    assert.ok(first.slots.some((slot) => slot.id === 'todos'), 'the opening snapshot carries the checklist slot');
+    const eventsBeforeChange = watchedTypes.length;
 
     // Another client writes a new exchange; nothing reaches this adapter's SDK stream.
     appendFileSync(
@@ -1301,6 +1310,9 @@ describe('ClaudeAgentAdapter — watched sessions another client drives', () => 
     const second = seen[seen.length - 1]!;
     assert.deepEqual(second.turns.map((t) => t.id), ['u1', 'u2']);
     assert.equal(second.epoch, first.epoch, 'the watcher keeps its epoch so clients keep rows older than the snapshot');
+    assert.ok(second.slots.some((slot) => slot.id === 'todos'), 'the pushed snapshot names the slots it kept');
+    const afterChange = watchedTypes.slice(eventsBeforeChange);
+    assert.ok(!afterChange.some((t) => t === 'slot_summary_upsert' || t === 'slot_deleted'), 'unchanged slots are not re-broadcast');
     ac.abort();
     await consuming.catch(() => undefined);
   });
