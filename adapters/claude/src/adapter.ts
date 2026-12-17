@@ -335,6 +335,13 @@ const DEFAULT_TITLE = "New conversation";
 const CONTINUATION_MARKER = COMPACTION_MARKER;
 /** Tag this adapter puts on a session it forked, so the fork stays its own conversation instead of folding back. */
 const AFIELD_FORK_TAG = "afield-fork";
+/**
+ * The first window read from a transcript's tail to find its last real activity. Claude Code writes a
+ * transcript append-only, so the newest timestamped record sits near the end; the window grows (doubling)
+ * when the tail holds only timestamp-less bookkeeping (`cost-state` rows appended on a CLI exit can span
+ * over 100 KB), and the resolved time is cached per file state.
+ */
+const ACTIVITY_TAIL_BYTES = 64 * 1024;
 
 /** One line of a Claude transcript, as far as hydration and compaction folding read it. */
 interface TranscriptRecord {
@@ -402,6 +409,25 @@ function canonicalCwd(dir: string): string {
 
 function iso(ms: number | undefined): string {
   return new Date(ms && Number.isFinite(ms) ? ms : Date.now()).toISOString();
+}
+
+/** The newest ISO `timestamp` among JSONL lines, scanning from the end; torn or timestamp-less lines are skipped. */
+function lastTimestampMs(text: string): number | null {
+  const lines = text.split("\n");
+  for (let i = lines.length - 1; i >= 0; i -= 1) {
+    const line = lines[i]!.trim();
+    if (!line) continue;
+    let rec: unknown;
+    try {
+      rec = JSON.parse(line);
+    } catch {
+      continue; // a torn line while Claude is still writing
+    }
+    if (!isRec(rec) || typeof rec.timestamp !== "string") continue;
+    const ms = Date.parse(rec.timestamp);
+    if (Number.isFinite(ms)) return ms;
+  }
+  return null;
 }
 
 function clip(text: string, max: number): string {
@@ -530,6 +556,11 @@ export class ClaudeAgentAdapter implements AapHandler {
   private projectsCache: { at: number; dirs: string[] } | null = null;
   /** Whether a stored session is a compaction continuation; a transcript's opening never changes, so this is kept. */
   private readonly continuationCache = new Map<ID, boolean>();
+  /**
+   * A transcript's real last activity (newest record carrying a `timestamp`), per session. Reused while the
+   * file's reported mtime and size are unchanged, so a refresh does not re-read 300 tails every few seconds.
+   */
+  private readonly activityCache = new Map<ID, { lastModified: number; fileSize: number | undefined; ms: number | null }>();
   /** Native ids folded into a conversation, so a client still holding the pre-compaction id lands on it. */
   private readonly chainIds = new Map<ID, ID>();
   /** The conversation a transcript's first user message belongs to, so copied session files fold instead of listing again. */
@@ -750,7 +781,7 @@ export class ClaudeAgentAdapter implements AapHandler {
     ];
   }
 
-  protected sessionFromInfo(info: SDKSessionInfo, st: SessionState): Session {
+  protected sessionFromInfo(info: SDKSessionInfo, st: SessionState, updatedAtMs: number = info.lastModified): Session {
     const title = clip(info.customTitle || info.summary || info.firstPrompt || "Untitled", 80);
     return {
       id: info.sessionId,
@@ -761,7 +792,7 @@ export class ClaudeAgentAdapter implements AapHandler {
       ...(info.gitBranch ? { branch: info.gitBranch } : {}),
       status: "idle",
       created_at: iso(info.createdAt ?? info.lastModified),
-      updated_at: iso(info.lastModified),
+      updated_at: iso(updatedAtMs),
       capabilities: buildClaudeCapabilities({ running: false, checkpointing: true }),
       selections: this.selectionsFor(st),
       commands: this.catalog?.commands ?? [],
@@ -797,7 +828,7 @@ export class ClaudeAgentAdapter implements AapHandler {
           if (await this.isCompactionContinuation(info)) {
             const host = this.chainHost(info, title, cwd);
             if (host) {
-              this.foldContinuation(host, info, title);
+              this.foldContinuation(host, info, title, await this.sessionActivityMs(info));
               continue;
             }
           }
@@ -809,7 +840,7 @@ export class ClaudeAgentAdapter implements AapHandler {
             const root = this.familyRoot.get(identity);
             const host = root && root !== info.sessionId ? this.states.get(root) : undefined;
             if (host) {
-              this.foldContinuation(host, info, title);
+              this.foldContinuation(host, info, title, await this.sessionActivityMs(info));
               continue;
             }
           }
@@ -818,7 +849,7 @@ export class ClaudeAgentAdapter implements AapHandler {
             const st = this.newState(info.sessionId, cwd, true);
             st.mode = await defaultModeFor(cwd);
             st.seenModified = info.lastModified;
-            this.engine.registerSession(this.sessionFromInfo(info, st));
+            this.engine.registerSession(this.sessionFromInfo(info, st, await this.sessionActivityMs(info)));
             // A fork is a conversation of its own; copies of it fold into the fork from here on.
             if (identity && (forked || !this.familyRoot.has(identity))) this.familyRoot.set(identity, info.sessionId);
             continue;
@@ -828,7 +859,8 @@ export class ClaudeAgentAdapter implements AapHandler {
           // Changed on disk while the adapter was not driving it: reload the transcript on next open.
           known.seenModified = info.lastModified;
           known.hydration = null;
-          this.engine.updateSession(known.id, (cur) => ({ ...cur, title, updated_at: iso(info.lastModified) }));
+          const updatedAtMs = await this.sessionActivityMs(info);
+          this.engine.updateSession(known.id, (cur) => ({ ...cur, title, updated_at: iso(updatedAtMs) }));
         }
       } finally {
         this.listInflight = null;
@@ -879,7 +911,7 @@ export class ClaudeAgentAdapter implements AapHandler {
   }
 
   /** Point `host` at the continuation's transcript and retire it as a separate conversation. */
-  private foldContinuation(host: SessionState, info: SDKSessionInfo, title: string): void {
+  private foldContinuation(host: SessionState, info: SDKSessionInfo, title: string, updatedAtMs: number): void {
     const hidden = this.states.get(info.sessionId);
     if (hidden && hidden.id !== host.id) {
       // An earlier adapter run listed this continuation on its own; take it out of the list.
@@ -900,9 +932,75 @@ export class ClaudeAgentAdapter implements AapHandler {
     this.engine.updateSession(host.id, (cur) => ({
       ...cur,
       title,
-      updated_at: iso(info.lastModified),
+      updated_at: iso(updatedAtMs),
       native_session_id: info.sessionId,
     }));
+  }
+
+  /**
+   * A session's real last activity (ms): the newest `timestamp` among its transcript's records.
+   *
+   * `SDKSessionInfo.lastModified` is the transcript file's mtime, and Claude Code appends timestamp-less bookkeeping
+   * (`cost-state`) when a CLI process exits — an old conversation's file then reads as "modified now" and the list
+   * sorts it above sessions that were actually used more recently. The transcript is append-only and its
+   * conversation records (and system records) carry an ISO `timestamp`, so the newest one is the true activity
+   * time; without a readable transcript or any timestamp the SDK's mtime stays the fallback.
+   */
+  private async sessionActivityMs(info: SDKSessionInfo): Promise<number> {
+    const cached = this.activityCache.get(info.sessionId);
+    if (cached && cached.lastModified === info.lastModified && cached.fileSize === info.fileSize) {
+      return this.clampActivityMs(cached.ms ?? info.lastModified, info);
+    }
+    const ms = await this.readLastActivityMs(info.sessionId);
+    this.activityCache.set(info.sessionId, { lastModified: info.lastModified, fileSize: info.fileSize, ms });
+    if (this.activityCache.size > 2000) {
+      // Forget the oldest entries instead of growing without bound; the session list itself is capped.
+      let drop = this.activityCache.size - 1000;
+      for (const key of this.activityCache.keys()) {
+        this.activityCache.delete(key);
+        if (--drop <= 0) break;
+      }
+    }
+    return this.clampActivityMs(ms ?? info.lastModified, info);
+  }
+
+  /** A transcript's activity can never predate the session's creation. */
+  private clampActivityMs(ms: number, info: SDKSessionInfo): number {
+    return info.createdAt !== undefined && ms < info.createdAt ? info.createdAt : ms;
+  }
+
+  /** Reads growing windows of the transcript tail for the newest record carrying a `timestamp`. */
+  private async readLastActivityMs(sessionId: ID): Promise<number | null> {
+    for (const dir of await this.claudeProjects()) {
+      const file = join(dir, `${sessionId}.jsonl`);
+      let handle;
+      try {
+        handle = await open(file, "r");
+      } catch {
+        continue;
+      }
+      try {
+        const size = (await handle.stat()).size;
+        if (size <= 0) return null;
+        let window = ACTIVITY_TAIL_BYTES;
+        while (true) {
+          const len = Math.min(size, window);
+          const buf = Buffer.alloc(len);
+          const { bytesRead } = await handle.read(buf, 0, len, size - len);
+          // Only whole lines from the end matter; a window that starts mid-file begins mid-line, and that
+          // torn leading fragment fails to parse and is skipped.
+          const ms = lastTimestampMs(buf.subarray(0, bytesRead).toString("utf8"));
+          if (ms !== null) return ms;
+          if (len === size) return null;
+          window *= 2;
+        }
+      } catch {
+        return null;
+      } finally {
+        await handle.close().catch(() => undefined);
+      }
+    }
+    return null;
   }
 
   /** Project folders under Claude's config root, where each session's transcript lives; scanned rarely. */
