@@ -122,6 +122,12 @@ export interface ClaudeAdapterOptions {
   sessionListLimit?: number;
   /** Claude's config root (where `projects/` holds transcripts); defaults to `$CLAUDE_CONFIG_DIR` or `~/.claude`. */
   claudeConfigDir?: string;
+  /**
+   * How often a watched session the adapter is not driving is checked for transcript changes (default 2000 ms;
+   * 0 disables). A session driven by another client (CLI/TUI, a second connector) never reports through this
+   * adapter's SDK stream; following its transcript is the only way a watcher sees it advance.
+   */
+  externalTranscriptPollMs?: number;
   sdk?: ClaudeSdk;
 }
 
@@ -481,6 +487,23 @@ function lastTimestampMs(text: string): number | null {
     if (Number.isFinite(ms)) return ms;
   }
   return null;
+}
+
+/** Sleeps `ms`, waking early when `signal` aborts. */
+function abortableDelay(ms: number, signal: AbortSignal): Promise<void> {
+  return new Promise((resolve) => {
+    if (signal.aborted) {
+      resolve();
+      return;
+    }
+    const done = (): void => {
+      clearTimeout(timer);
+      signal.removeEventListener("abort", done);
+      resolve();
+    };
+    const timer = setTimeout(done, ms);
+    signal.addEventListener("abort", done, { once: true });
+  });
 }
 
 function clip(text: string, max: number): string {
@@ -1116,6 +1139,25 @@ export class ClaudeAgentAdapter implements AapHandler {
     return null;
   }
 
+  /** Size and mtime of the conversation's transcript file(s), to notice changes another client wrote. */
+  private async transcriptSignature(st: SessionState): Promise<string> {
+    const ids = st.chain.length > 0 ? st.chain : [st.nativeId ?? st.id];
+    const dirs = await this.claudeProjects();
+    const parts: string[] = [];
+    for (const id of ids) {
+      for (const dir of dirs) {
+        try {
+          const info = await stat(join(dir, `${id}.jsonl`));
+          parts.push(`${id}:${info.size}:${info.mtimeMs}`);
+          break;
+        } catch {
+          continue;
+        }
+      }
+    }
+    return parts.join("|");
+  }
+
   /**
    * The uuid of a transcript's first real user message. Copies of a conversation (a resume writes the whole history to
    * a new session file) keep it, so it tells which transcript is the same conversation.
@@ -1199,9 +1241,9 @@ export class ClaudeAgentAdapter implements AapHandler {
     return (await this.sdk.getSessionMessages(st.nativeId ?? st.id, { dir: st.cwd })) as HistoryMessage[];
   }
 
-  protected ensureHydrated(st: SessionState): Promise<void> {
+  protected ensureHydrated(st: SessionState, options: { keepEpoch?: boolean } = {}): Promise<void> {
     if (!st.hydration) {
-      st.hydration = this.hydrate(st).catch((err: unknown) => {
+      st.hydration = this.hydrate(st, options).catch((err: unknown) => {
         st.hydration = null;
         throw AapError.fromUnknown(err);
       });
@@ -1209,14 +1251,21 @@ export class ClaudeAgentAdapter implements AapHandler {
     return st.hydration;
   }
 
-  protected async hydrate(st: SessionState): Promise<void> {
+  /**
+   * Rebuilds the timeline from the transcript. `keepEpoch` is for a session another client drives: the
+   * conversation simply continues, and watchers keep rows older than the snapshot only while the epoch stays the
+   * same. `resetTimelineEpoch` pushes the fresh snapshot to the session's watchers either way.
+   */
+  protected async hydrate(st: SessionState, options: { keepEpoch?: boolean } = {}): Promise<void> {
     if (!st.exists || st.live || st.turn) return;
     const session = this.engine.getSession(st.id);
     const messages = await this.historyMessages(st);
     if (st.live || st.turn) return;
     const built = buildHistory(messages, session.updated_at);
     this.estimateContext(st, messages);
-    this.syncHeader(st);
+    const newest = built.turns[built.turns.length - 1];
+    const newestAt = newest?.ended_at || newest?.started_at || "";
+    this.syncHeader(st, options.keepEpoch && newestAt ? { updated_at: newestAt } : {});
     for (const slot of this.engine.getSnapshot(st.id, 0).slots) this.engine.deleteSlot(st.id, slot.id);
     st.slots.clear();
     st.toolSlots.clear();
@@ -1226,8 +1275,10 @@ export class ClaudeAgentAdapter implements AapHandler {
       const last = isRec(turn.ext) && typeof turn.ext["claude/last_uuid"] === "string" ? turn.ext["claude/last_uuid"] : undefined;
       if (last) st.lastUuid.set(turn.id, last);
     }
-    this.engine.resetTimelineEpoch(st.id, built.turns);
-    const now = session.updated_at;
+    const epoch = options.keepEpoch ? this.engine.getSnapshot(st.id, 0).epoch : undefined;
+    if (epoch) this.engine.resetTimelineEpoch(st.id, built.turns, epoch);
+    else this.engine.resetTimelineEpoch(st.id, built.turns);
+    const now = options.keepEpoch && newestAt ? newestAt : session.updated_at;
     if (built.todos && built.todos.length > 0) {
       this.engine.upsertChecklistSlot(
         st.id,
@@ -1683,10 +1734,63 @@ export class ClaudeAgentAdapter implements AapHandler {
   ): AsyncIterable<WatchEvent> {
     const st = this.state(params.session_id);
     await this.ensureHydrated(st);
-    yield* this.engine.watchSession(st.id, params.max_turns ?? 50, ctx.signal, {
+    const watcher = this.engine.watchSession(st.id, params.max_turns ?? 50, ctx.signal, {
       ...(params.include_commands !== undefined ? { includeCommands: params.include_commands } : {}),
       ...(params.slot_kinds !== undefined ? { slotKinds: params.slot_kinds } : {}),
     });
+    // A session another client drives (CLI/TUI, a second connector) never reports through this adapter's SDK
+    // stream: without following its transcript a watcher would hold the subscription-time snapshot forever.
+    if (st.live) {
+      yield* watcher;
+      return;
+    }
+    const follow = new AbortController();
+    const stopFollow = (): void => follow.abort();
+    ctx.signal?.addEventListener("abort", stopFollow, { once: true });
+    const baseline = await this.transcriptSignature(st);
+    const follower = this.followExternalTranscript(st, baseline, follow.signal);
+    try {
+      for await (const event of watcher) yield event;
+    } finally {
+      stopFollow();
+      ctx.signal?.removeEventListener("abort", stopFollow);
+      await follower.catch(() => undefined);
+    }
+  }
+
+  /**
+   * Notices changes another client writes to a watched session's transcript and pushes a rebuilt snapshot (same
+   * epoch) to the session's watchers. Runs for the subscription's lifetime; the session's own SDK stream keeps
+   * owning updates if the adapter starts driving it.
+   */
+  protected async followExternalTranscript(
+    st: SessionState,
+    baseline: string,
+    signal: AbortSignal,
+  ): Promise<void> {
+    const interval = this.options.externalTranscriptPollMs ?? 2000;
+    if (interval <= 0) return;
+    let last = baseline;
+    let reloading = false;
+    while (!signal.aborted) {
+      await abortableDelay(interval, signal);
+      if (signal.aborted) return;
+      // The adapter's own SDK stream owns the session once it drives it.
+      if (st.live || st.turn) return;
+      if (reloading) continue;
+      const signature = await this.transcriptSignature(st);
+      if (!signature || signature === last) continue;
+      last = signature;
+      reloading = true;
+      try {
+        st.hydration = null;
+        await this.ensureHydrated(st, { keepEpoch: true });
+      } catch {
+        // Keep following: the next change (or the next request) hydrates again.
+      } finally {
+        reloading = false;
+      }
+    }
   }
 
   async getCommands(params: { session_id: ID }, _ctx: CallOptions): Promise<{ commands: Command[] }> {
