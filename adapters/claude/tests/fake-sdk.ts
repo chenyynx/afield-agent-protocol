@@ -185,10 +185,25 @@ export interface StoredSession {
   tag?: string;
 }
 
+export interface FakeMcpTool {
+  name: string;
+  description: string;
+  inputSchema: unknown;
+  handler: (args: Record<string, unknown>, extra: unknown) => Promise<{ content: Array<{ type: string; text?: string }> }>;
+}
+
+export interface FakeMcpServer {
+  name: string;
+  version?: string;
+  tools?: FakeMcpTool[];
+}
+
 /** In-memory `ClaudeSdk`: sessions live in a map, every `query()` becomes a recorded FakeQuery. */
 export class FakeSdk {
   readonly queries: FakeQuery[] = [];
   readonly sessions = new Map<string, StoredSession>();
+  /** In-process MCP servers the adapter registered (`createSdkMcpServer`), with their tool handlers callable. */
+  readonly mcpServers: FakeMcpServer[] = [];
   readonly renamed: Array<{ id: string; title: string }> = [];
   readonly tagged: Array<{ id: string; tag: string | null }> = [];
   readonly deleted: string[] = [];
@@ -267,6 +282,16 @@ export class FakeSdk {
     },
     listSubagents: async () => [] as string[],
     getSubagentMessages: async () => [] as Msg[],
+    createSdkMcpServer: (options: FakeMcpServer) => {
+      this.mcpServers.push(options);
+      return { type: 'sdk', name: options.name, instance: {} };
+    },
+    tool: (name: string, description: string, inputSchema: unknown, handler: FakeMcpTool['handler']) => ({
+      name,
+      description,
+      inputSchema,
+      handler,
+    }),
   };
 
   get sdk(): ClaudeSdk {
