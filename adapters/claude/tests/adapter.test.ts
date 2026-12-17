@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { appendFileSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import * as path from 'node:path';
 import { afterEach, describe, it } from 'node:test';
@@ -1261,3 +1261,48 @@ describe('ClaudeAgentAdapter — turn completion status & delayed result fallbac
 
 void waitFor;
 void ({} as Interaction);
+
+describe('ClaudeAgentAdapter — watched sessions another client drives', () => {
+  const record = (value: Record<string, unknown>): string => `${JSON.stringify(value)}\n`;
+
+  it('pushes a fresh snapshot when the transcript changes while watched', async () => {
+    const configRoot = realpathSync(mkdtempSync(path.join(os.tmpdir(), 'claude-config-')));
+    cleanups.push(() => rmSync(configRoot, { recursive: true, force: true }));
+    const h = await setup({ claudeConfigDir: configRoot, externalTranscriptPollMs: 20 });
+    const projectDir = path.join(configRoot, 'projects', '-project');
+    mkdirSync(projectDir, { recursive: true });
+    const createdAt = Date.now() - 60_000;
+    h.fake.addSession({ id: 's-ext', cwd: h.cwd, title: 'External', createdAt, modified: createdAt + 1_000, firstPrompt: 'one', messages: [] });
+    const file = path.join(projectDir, 's-ext.jsonl');
+    writeFileSync(
+      file,
+      record({ type: 'user', uuid: 'u1', message: { role: 'user', content: 'one' } }) +
+        record({ type: 'assistant', uuid: 'a1', parentUuid: 'u1', message: { id: 'm1', content: [{ type: 'text', text: 'first' }] } }),
+    );
+    await h.adapter.getSession({ session_id: 's-ext' }, ctx);
+    const ac = new AbortController();
+    const seen: Snapshot[] = [];
+    const consuming = (async () => {
+      for await (const event of h.adapter.watchSession({ session_id: 's-ext', max_turns: 10 }, { signal: ac.signal })) {
+        if (event.type === 'snapshot' && event.snapshot) seen.push(event.snapshot);
+      }
+    })();
+    await waitFor(() => seen.length, (n) => n >= 1, 'initial snapshot');
+    const first = seen[0]!;
+    assert.equal(first.turns.length, 1);
+
+    // Another client writes a new exchange; nothing reaches this adapter's SDK stream.
+    appendFileSync(
+      file,
+      record({ type: 'user', uuid: 'u2', parentUuid: 'a1', message: { role: 'user', content: 'again' } }) +
+        record({ type: 'assistant', uuid: 'a2', parentUuid: 'u2', message: { id: 'm2', content: [{ type: 'text', text: 'second' }] } }),
+    );
+    await waitFor(() => seen.length, (n) => n >= 2, 'snapshot after the transcript changed', 3_000);
+    const second = seen[seen.length - 1]!;
+    assert.deepEqual(second.turns.map((t) => t.id), ['u1', 'u2']);
+    assert.equal(second.epoch, first.epoch, 'the watcher keeps its epoch so clients keep rows older than the snapshot');
+    ac.abort();
+    await consuming.catch(() => undefined);
+  });
+});
+
