@@ -301,6 +301,81 @@ interface ToolRef {
 
 type TimelineSlot = SlotSummary & { kind: "timeline" };
 
+interface AskUserQuestionForm {
+  fields: FormField[];
+  /** Field id (`q<index>`) -> the question text Claude expects as the answers-map key. */
+  questionTextByFieldId: Record<string, string>;
+  /** Field id -> stable option id (`o<index>`) -> the human label Claude expects back. */
+  optionLabelsByFieldId: Record<string, Record<string, string>>;
+}
+
+/**
+ * Turn Claude's `AskUserQuestion` input into the AAP form fields.
+ *
+ * Option ids are stable (`o<index>`), never the label: two options may share a
+ * label, and a client must be able to pick the second one. The shape is
+ * validated the same way v2's `claude_input_request` does — a malformed form
+ * rejects the tool call instead of producing a card that silently merges or
+ * cannot be submitted.
+ */
+function parseAskUserQuestion(input: Record<string, unknown>): AskUserQuestionForm {
+  const rawQuestions = input.questions;
+  if (!Array.isArray(rawQuestions) || rawQuestions.length === 0) {
+    throw new Error("AskUserQuestion requires a non-empty questions array");
+  }
+  const fields: FormField[] = [];
+  const questionTextByFieldId: Record<string, string> = {};
+  const optionLabelsByFieldId: Record<string, Record<string, string>> = {};
+  const seenQuestions = new Set<string>();
+  rawQuestions.forEach((rawQuestion, questionIndex) => {
+    if (!isRec(rawQuestion)) throw new Error("AskUserQuestion question must be an object");
+    const questionText = rawQuestion.question;
+    if (typeof questionText !== "string" || questionText.trim().length === 0) {
+      throw new Error("AskUserQuestion question is required");
+    }
+    if (seenQuestions.has(questionText)) {
+      throw new Error("AskUserQuestion question text must be unique");
+    }
+    seenQuestions.add(questionText);
+    const multiSelect = rawQuestion.multiSelect ?? false;
+    if (typeof multiSelect !== "boolean") {
+      throw new Error("AskUserQuestion multiSelect must be a boolean");
+    }
+    const rawOptions = rawQuestion.options;
+    if (!Array.isArray(rawOptions)) {
+      throw new Error("AskUserQuestion options must be an array");
+    }
+    const labels: Record<string, string> = {};
+    const options = rawOptions.map((rawOption, optionIndex) => {
+      if (!isRec(rawOption)) throw new Error("AskUserQuestion option must be an object");
+      const label = rawOption.label;
+      if (typeof label !== "string" || label.trim().length === 0) {
+        throw new Error("AskUserQuestion option label is required");
+      }
+      const value = `o${optionIndex}`;
+      labels[value] = label;
+      return {
+        value,
+        label,
+        ...(typeof rawOption.description === "string" && rawOption.description
+          ? { description: rawOption.description }
+          : {}),
+      };
+    });
+    const fieldId = `q${questionIndex}`;
+    questionTextByFieldId[fieldId] = questionText;
+    optionLabelsByFieldId[fieldId] = labels;
+    fields.push({
+      id: fieldId,
+      label: questionText,
+      ...(typeof rawQuestion.header === "string" && rawQuestion.header ? { description: rawQuestion.header } : {}),
+      required: true,
+      input: { type: multiSelect ? "multi_select" : "single_select", options, allow_custom: true },
+    } as FormField);
+  });
+  return { fields, questionTextByFieldId, optionLabelsByFieldId };
+}
+
 type PendingInteraction =
   | {
       sessionId: ID;
@@ -309,6 +384,8 @@ type PendingInteraction =
       suggestions: PermissionUpdate[];
       /** The `tool_use` the request belongs to, so an answer can be recorded on its tool item. */
       toolUseId?: string;
+      /** Present for a question: the option id -> label mapping used to translate the answer back. */
+      questionForm?: AskUserQuestionForm;
       resolve: (result: PermissionResult) => void;
     }
   | {
@@ -2462,27 +2539,13 @@ export class ClaudeAgentAdapter implements AapHandler {
       };
       let interaction: Interaction;
       let kind: PendingInteraction["kind"] = "permission";
+      let questionForm: AskUserQuestionForm | undefined;
       const suggestions = opts.suppressAlwaysAllowRule ? [] : (opts.suggestions ?? []);
 
-      if (toolName === "AskUserQuestion" && Array.isArray(input.questions)) {
+      if (toolName === "AskUserQuestion") {
         kind = "question";
-        const fields: FormField[] = input.questions.flatMap((q, idx) => {
-          if (!isRec(q) || typeof q.question !== "string") return [];
-          const options = (Array.isArray(q.options) ? q.options : []).flatMap((o) =>
-            isRec(o) && typeof o.label === "string"
-              ? [{ value: o.label, label: o.label, ...(typeof o.description === "string" ? { description: o.description } : {}) }]
-              : [],
-          );
-          return [
-            {
-              id: `q${idx}`,
-              label: q.question,
-              ...(typeof q.header === "string" ? { description: q.header } : {}),
-              required: true,
-              input: { type: q.multiSelect === true ? "multi_select" : "single_select", options, allow_custom: true },
-            } as FormField,
-          ];
-        });
+        questionForm = parseAskUserQuestion(input);
+        const fields = questionForm.fields;
         interaction = {
           ...base,
           role: "question",
@@ -2563,7 +2626,15 @@ export class ClaudeAgentAdapter implements AapHandler {
       };
       this.flush(st);
       this.cancelEndTurnTimer(st);
-      this.pending.set(id, { sessionId: st.id, kind, input, suggestions, toolUseId: opts.toolUseID, resolve: settle });
+      this.pending.set(id, {
+        sessionId: st.id,
+        kind,
+        input,
+        suggestions,
+        toolUseId: opts.toolUseID,
+        ...(questionForm ? { questionForm } : {}),
+        resolve: settle,
+      });
       if (opts.signal.aborted) return onAbort();
       opts.signal.addEventListener("abort", onAbort, { once: true });
       this.engine.putInteraction(st.id, interaction);
@@ -2783,12 +2854,17 @@ export class ClaudeAgentAdapter implements AapHandler {
         const answers: Record<string, string> = {};
         questions.forEach((q, idx) => {
           if (!isRec(q) || typeof q.question !== "string") return;
-          const value = values[`q${idx}`];
+          const fieldId = `q${idx}`;
+          const value = values[fieldId];
           const parts = Array.isArray(value) ? value : [value];
+          const labels = pending.questionForm?.optionLabelsByFieldId[fieldId] ?? {};
           const chosen = parts
             .filter((v): v is string => typeof v === "string")
             .map((v) => v.trim())
-            .filter(Boolean);
+            .filter(Boolean)
+            // Clients send the stable option id; Claude's answers map expects
+            // the label. Anything not in the table is custom text and stays.
+            .map((v) => labels[v] ?? v);
           // A skipped question is left out of the answers, never answered with an empty string.
           if (chosen.length === 0) return;
           answers[q.question] = chosen.join(", ");

@@ -191,6 +191,84 @@ describe('Claude adapter — question answers', () => {
     assert.equal(output.questions?.length, 2);
     assert.equal(output.text, 'The user chose not to answer these questions.');
   });
+  it('uses stable option ids and maps the chosen ids back to labels', async () => {
+    const h = await setup();
+    const out: { result?: { behavior: string; updatedInput?: { answers?: Record<string, string> } } } = {};
+    askQuestion(h, out);
+    const { session } = await h.adapter.createSession({ cwd: h.cwd, initial_send: { client_msg_id: 'c1', parts: text('ask me') } }, ctx);
+    const i = await firstInteraction(h, session.id);
+    const form = i.actions.find((a) => a.id === 'submit');
+    assert.ok(form && form.kind === 'form');
+    const fields = (form as { fields?: Array<{ input?: { options?: Array<{ value?: string; label?: string }> } }> }).fields ?? [];
+    assert.deepEqual(fields.map((f) => (f.input?.options ?? []).map((o) => o.value)), [['o0', 'o1'], ['o0', 'o1']]);
+    await h.adapter.interact(
+      { session_id: session.id, interaction_id: i.id, action_id: 'submit', input: { q0: 'o1', q1: ['o0', 'o1'] } as never },
+      ctx,
+    );
+    await idle(h, session.id);
+    assert.equal(out.result?.behavior, 'allow');
+    assert.deepEqual(out.result?.updatedInput?.answers, { 'Which color?': 'Blue', 'Which extras?': 'Cheese, Olives' });
+  });
+
+  it('keeps duplicate option labels distinct through their stable ids', async () => {
+    const h = await setup();
+    const input = { questions: [{ question: 'Pick one?', options: [{ label: 'Same' }, { label: 'Same' }] }] };
+    const out: { result?: { behavior: string; updatedInput?: { answers?: Record<string, string> } } } = {};
+    h.fake.handler = async (q, user) => {
+      q.emit({
+        type: 'assistant',
+        uuid: 'a_dup',
+        parent_tool_use_id: null,
+        message: { id: 'msg_dup', content: [{ type: 'tool_use', id: 'tu_dup', name: 'AskUserQuestion', input }] },
+      });
+      const canUse = q.options.canUseTool as CanUse;
+      out.result = await canUse('AskUserQuestion', input, { toolUseID: 'tu_dup', signal: new AbortController().signal });
+      q.reply(user, 'done');
+    };
+    const { session } = await h.adapter.createSession({ cwd: h.cwd, initial_send: { client_msg_id: 'c1', parts: text('ask me') } }, ctx);
+    const i = await firstInteraction(h, session.id);
+    const form = i.actions.find((a) => a.id === 'submit');
+    const fields = (form as { fields?: Array<{ input?: { options?: Array<{ value?: string; label?: string }> } }> }).fields ?? [];
+    assert.deepEqual(fields[0]?.input?.options?.map((o) => [o.value, o.label]), [['o0', 'Same'], ['o1', 'Same']]);
+    await h.adapter.interact(
+      { session_id: session.id, interaction_id: i.id, action_id: 'submit', input: { q0: 'o1' } as never },
+      ctx,
+    );
+    await idle(h, session.id);
+    assert.deepEqual(out.result?.updatedInput?.answers, { 'Pick one?': 'Same' });
+  });
+
+  it('rejects duplicate question text and an empty option label', async () => {
+    const h = await setup();
+    const errors: unknown[] = [];
+    h.fake.handler = async (q, user) => {
+      const canUse = q.options.canUseTool as CanUse;
+      for (const input of [
+        {
+          questions: [
+            { question: 'Same?', options: [{ label: 'A' }] },
+            { question: 'Same?', options: [{ label: 'B' }] },
+          ],
+        },
+        { questions: [{ question: 'Which?', options: [{ label: '  ' }] }] },
+        { questions: [] },
+      ]) {
+        try {
+          await canUse('AskUserQuestion', input, { toolUseID: 'tu_bad', signal: new AbortController().signal });
+          errors.push(null);
+        } catch (error) {
+          errors.push(error);
+        }
+      }
+      q.reply(user, 'done');
+    };
+    const { session } = await h.adapter.createSession({ cwd: h.cwd, initial_send: { client_msg_id: 'c1', parts: text('ask me') } }, ctx);
+    await idle(h, session.id);
+    assert.equal(errors.length, 3);
+    assert.match(String((errors[0] as Error).message), /unique/);
+    assert.match(String((errors[1] as Error).message), /option label is required/);
+    assert.match(String((errors[2] as Error).message), /non-empty questions/);
+  });
 });
 
 describe('Claude adapter — subagent slots and per-task stop', () => {
