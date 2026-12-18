@@ -16,6 +16,15 @@ import {
 import { formatSlashCommandLine } from "@afield/aap/adapters";
 import type { ModelInfo } from "@anthropic-ai/claude-agent-sdk";
 
+import {
+  ledgerIndexFor,
+  resolveLedgerOrders,
+  textKey,
+  thinkingKey,
+  toolKey,
+  type BlobLedger,
+  type MessageBlockOrder,
+} from "./block-order.js";
 import { toolLineStat } from "./diff-stats.js";
 import { isTitleToolName } from "./title-tool.js";
 
@@ -598,8 +607,28 @@ export function blockOrderExt(nativeMessageId: string | undefined, blockIndex: n
   return ext;
 }
 
+/**
+ * The absolute content-array index of one record block, from the message's
+ * resolved request-ledger order. Undefined whenever the ledger cannot prove
+ * one (no order, a conflicting order, or a block outside it).
+ */
+function ledgerBlockIndex(order: MessageBlockOrder | null | undefined, block: Record<string, unknown>): number | undefined {
+  if (!order) return undefined;
+  if (block.type === "tool_use" && typeof block.id === "string" && block.id) {
+    return ledgerIndexFor(order, "tool", toolKey(block.id));
+  }
+  if (block.type === "thinking" || block.type === "reasoning" || block.type === "redacted_thinking") {
+    const text = typeof block.thinking === "string" ? block.thinking : typeof block.text === "string" ? block.text : undefined;
+    return ledgerIndexFor(order, "thinking", thinkingKey(block.signature, text));
+  }
+  if (block.type === "text" && typeof block.text === "string" && block.text) {
+    return ledgerIndexFor(order, "text", textKey(block.text));
+  }
+  return undefined;
+}
+
 /** Rebuilds turns from a stored transcript. A turn starts at each real user prompt and takes that message's uuid as its id. */
-export function buildHistory(messages: readonly HistoryMessage[], at: string): BuiltHistory {
+export function buildHistory(messages: readonly HistoryMessage[], at: string, ledgers: readonly BlobLedger[] = []): BuiltHistory {
   const turns: Turn[] = [];
   const tools = new Map<string, ToolItem>();
   const agentCalls: BuiltHistory["agentCalls"] = new Map();
@@ -611,7 +640,9 @@ export function buildHistory(messages: readonly HistoryMessage[], at: string): B
   const interrupted = new Set<string>();
 
   // A transcript may split one assistant message across several records; only a record carrying the message's whole
-  // content array can declare absolute block indexes, so count the records per native message id first.
+  // content array can declare absolute block indexes, so count the records per native message id first. A split
+  // message takes its indexes from the CLI's request ledger (the assembled content the model was given) when one can
+  // be attributed to it, and declares nothing when it cannot.
   const recordsPerMessage = new Map<string, number>();
   for (const msg of messages) {
     if (msg.type !== "assistant" || msg.parent_tool_use_id) continue;
@@ -619,6 +650,7 @@ export function buildHistory(messages: readonly HistoryMessage[], at: string): B
     if (typeof body.id !== "string" || !body.id) continue;
     recordsPerMessage.set(body.id, (recordsPerMessage.get(body.id) ?? 0) + 1);
   }
+  const ledgerOrders = resolveLedgerOrders(messages, ledgers);
 
   const open = (id: string, userUuid?: string, timestamp?: string): Turn => {
     const started = timestamp ?? at;
@@ -719,13 +751,16 @@ export function buildHistory(messages: readonly HistoryMessage[], at: string): B
       cur ??= open(msg.uuid, undefined, timestamp);
       const synthetic = isRec(body) && body.model === "<synthetic>";
       const nativeId = typeof body.id === "string" && body.id ? body.id : undefined;
-      // One record for the message: its array positions are the block indexes Claude assembled.
+      // One record for the message: its array positions are the block indexes Claude assembled. A message split
+      // across records uses the request ledger's assembled order when that ledger can be attributed to it.
       const whole = nativeId !== undefined && recordsPerMessage.get(nativeId) === 1;
+      const ledgerOrder = !whole && nativeId !== undefined ? ledgerOrders.get(nativeId) : undefined;
       const idBase = whole ? nativeId! : msg.uuid;
       content.forEach((b, idx) => {
         if (!isRec(b) || !cur) return;
         const seq = cur.items.length;
-        const orderExt = blockOrderExt(nativeId, whole ? idx : undefined);
+        const blockIndex = whole ? idx : ledgerBlockIndex(ledgerOrder, b);
+        const orderExt = blockOrderExt(nativeId, blockIndex);
         if (b.type === "text" && typeof b.text === "string" && b.text.trim()) {
           if (synthetic && b.text.trim() === NO_RESPONSE_MARKER) return;
           cur.items.push({ id: `m_${idBase}_${idx}`, seq, type: "message", parts: [{ type: "text", text: b.text }], ext: orderExt });

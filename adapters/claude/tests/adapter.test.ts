@@ -1318,3 +1318,55 @@ describe('ClaudeAgentAdapter — watched sessions another client drives', () => 
   });
 });
 
+
+describe('ClaudeAgentAdapter — request-ledger hydration', () => {
+  const record = (value: Record<string, unknown>): string => `${JSON.stringify(value)}\n`;
+
+  it('declares block indexes for a message split across transcript records from its request ledger', async () => {
+    const configRoot = realpathSync(mkdtempSync(path.join(os.tmpdir(), 'claude-config-')));
+    cleanups.push(() => rmSync(configRoot, { recursive: true, force: true }));
+    const h = await setup({ claudeConfigDir: configRoot });
+    const projectDir = path.join(configRoot, 'projects', '-project');
+    mkdirSync(projectDir, { recursive: true });
+    const createdAt = Date.now() - 60_000;
+    h.fake.addSession({ id: 's-ledger', cwd: h.cwd, title: 'Ledger', createdAt, modified: createdAt + 1_000, firstPrompt: 'go', messages: [] });
+    writeFileSync(
+      path.join(projectDir, 's-ledger.jsonl'),
+      record({ type: 'user', uuid: 'u1', message: { role: 'user', content: 'go' } }) +
+        record({
+          type: 'assistant',
+          uuid: 'a1',
+          parentUuid: 'u1',
+          message: { id: 'm1', content: [{ type: 'tool_use', id: 't1', name: 'Read', input: { file_path: '/x' } }] },
+        }) +
+        record({
+          type: 'assistant',
+          uuid: 'a2',
+          parentUuid: 'a1',
+          message: { id: 'm1', content: [{ type: 'text', text: 'after' }] },
+        }) +
+        record({
+          type: 'api-request-blob',
+          message: {
+            role: 'assistant',
+            id: 'm1',
+            content: [
+              { type: 'text', text: 'after' },
+              { type: 'tool_use', id: 't1', name: 'Read', input: { file_path: '/x' } },
+            ],
+          },
+        }),
+    );
+    await h.adapter.getSession({ session_id: 's-ledger' }, ctx);
+    const snap = await snapshot(h, 's-ledger');
+    const items = snap.turns[0]!.items;
+    const tool = items.find((item) => item.type === 'tool' && item.id === 't1');
+    const textItem = items.find((item) => item.type === 'message');
+    assert.ok(tool && textItem);
+    assert.equal(textItem.ext?.['afield/native_message_id'], 'm1');
+    assert.equal(textItem.ext?.['afield/content_block_index'], 0);
+    assert.equal(textItem.ext?.['afield/content_block_index_source'], 'message');
+    assert.equal(tool.ext?.['afield/content_block_index'], 1);
+    assert.equal(tool.ext?.['afield/content_block_index_source'], 'message');
+  });
+});
