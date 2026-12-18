@@ -46,6 +46,7 @@ import {
 } from "@afield/aap/adapters";
 
 import { AsyncQuestions, displayParts, isAsyncQuestion, questionForm } from "./async-questions.js";
+import { codexFileChangeLineStat } from "./line-stat.js";
 import {
   CODEX_LOCKED_REASON,
   CODEX_MODES,
@@ -996,16 +997,19 @@ export class CodexAdapter implements AapHandler {
       }
       case "fileChange": {
         const changes: any[] = Array.isArray(item.changes) ? item.changes : [];
+        const status = done ? (item.status === "completed" ? "completed" : "failed") : "in_progress";
+        const lineStat = codexFileChangeLineStat(status, changes);
         upsert({
           id,
           seq,
           type: "tool",
           title: changes.length === 1 ? `Edit ${changes[0].path}` : `Edit ${changes.length} files`,
           kind: "edit",
-          status: done ? (item.status === "completed" ? "completed" : "failed") : "in_progress",
+          status,
           input: { paths: changes.map((c) => c.path) },
           locations: changes.filter((c) => typeof c.path === "string" && c.path).map((c) => ({ path: c.path })),
           diffs: changes.filter((c) => typeof c.path === "string" && c.path).map((c) => ({ path: c.path, new_text: String(c.diff ?? "") })),
+          ...(lineStat ? { ext: { "afield/line_stat": lineStat } } : {}),
         });
         return;
       }
@@ -1907,16 +1911,19 @@ export class CodexAdapter implements AapHandler {
         };
       case "fileChange": {
         const changes: any[] = Array.isArray(item.changes) ? item.changes : [];
+        const status = done ? (item.status === "completed" ? "completed" : "failed") : "in_progress";
+        const lineStat = codexFileChangeLineStat(status, changes);
         return {
           id,
           seq,
           type: "tool",
           title: changes.length === 1 ? `Edit ${changes[0].path}` : `Edit ${changes.length} files`,
           kind: "edit",
-          status: done ? (item.status === "completed" ? "completed" : "failed") : "in_progress",
+          status,
           input: { paths: changes.map((c) => c.path) },
           locations: changes.filter((c) => typeof c.path === "string" && c.path).map((c) => ({ path: c.path })),
           diffs: changes.filter((c) => typeof c.path === "string" && c.path).map((c) => ({ path: c.path, new_text: String(c.diff ?? "") })),
+          ...(lineStat ? { ext: { "afield/line_stat": lineStat } } : {}),
         };
       }
       case "mcpToolCall":
