@@ -152,6 +152,20 @@ export interface ClaudeAdapterOptions {
   shouldAutoTitle?: (sessionId: ID) => boolean;
   /** Clock seam for tests (title throttle); defaults to `Date.now`. */
   now?: () => number;
+  /**
+   * Extra in-process MCP servers for one session's live query (e.g. a host's
+   * Phone Bridge tools), merged with the adapter's own servers. Evaluated when
+   * the live process starts, so a host can decide per session.
+   */
+  extraMcpServers?: (sessionId: ID) => Record<string, unknown> | undefined;
+  /** Extra system-prompt text appended after the Claude Code preset, per session. */
+  appendSystemPrompt?: (sessionId: ID) => string | undefined;
+  /**
+   * Host-owned tool names auto-allowed without a reader interaction (the host
+   * already gates consent, like the phone's own Phone Control switch). Checked
+   * before the permission flow, after the adapter's own title tool.
+   */
+  autoAllowTool?: (toolName: string) => boolean;
 }
 
 /** Extensions that `@anthropic-ai/claude-agent-sdk` launches via Node instead of as a native binary. */
@@ -1940,7 +1954,7 @@ export class ClaudeAgentAdapter implements AapHandler {
         prompt: input,
         options: {
           ...this.baseQueryOptions(st.cwd),
-          ...this.titleQueryOptions(st),
+          ...this.mcpPromptOptions(st),
           abortController: abort,
           ...(st.exists ? { resume: st.nativeId ?? st.id } : { sessionId: st.id }),
           ...(st.exists && st.resumeAt ? { resumeSessionAt: st.resumeAt } : {}),
@@ -1971,6 +1985,30 @@ export class ClaudeAgentAdapter implements AapHandler {
       st.starting = null;
     });
     return st.starting;
+  }
+
+  /**
+   * The live query's MCP servers and system-prompt append: the adapter's own
+   * in-process `change_title` server when the host opted the session in, plus
+   * whatever extra servers and prompt text the host supplies (`extraMcpServers`
+   * / `appendSystemPrompt`). Each part is all-or-nothing: no server means no
+   * prompt text pointing at a tool that cannot work.
+   */
+  protected mcpPromptOptions(st: SessionState): Record<string, unknown> {
+    const titleOptions = this.titleQueryOptions(st);
+    const titleServers = isRec(titleOptions.mcpServers) ? titleOptions.mcpServers : {};
+    const extraServers = this.options.extraMcpServers?.(st.id);
+    const mcpServers = { ...titleServers, ...(extraServers ?? {}) };
+    const titlePrompt =
+      isRec(titleOptions.systemPrompt) && typeof titleOptions.systemPrompt.append === "string"
+        ? titleOptions.systemPrompt.append
+        : undefined;
+    const extraPrompt = this.options.appendSystemPrompt?.(st.id)?.trim();
+    const append = [titlePrompt, extraPrompt].filter((value): value is string => Boolean(value)).join("\n\n");
+    return {
+      ...(Object.keys(mcpServers).length > 0 ? { mcpServers } : {}),
+      ...(append ? { systemPrompt: { type: "preset", preset: "claude_code", append } } : {}),
+    };
   }
 
   /**
@@ -2409,6 +2447,7 @@ export class ClaudeAgentAdapter implements AapHandler {
     // The adapter's own in-process title tool never asks the reader: it is hidden from the timeline and its only
     // effect is the guarded rename above.
     if (isTitleToolName(toolName)) return Promise.resolve({ behavior: "allow", updatedInput: input });
+    if (this.options.autoAllowTool?.(toolName)) return Promise.resolve({ behavior: "allow", updatedInput: input });
     return new Promise<PermissionResult>((resolve) => {
       const id = `int_${randomUUID()}`;
       const slotId = st.toolSlots.get(opts.toolUseID) ?? this.slotOfTool(st, opts.toolUseID);
