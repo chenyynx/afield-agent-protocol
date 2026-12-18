@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 
+import { blobLedgers } from '../src/block-order.js';
 import { toolLineStat } from '../src/diff-stats.js';
 import { buildHistory, type HistoryMessage } from '../src/mapper.js';
 
@@ -288,5 +289,123 @@ describe('Claude adapter — line statistics', () => {
     assert.deepEqual(toolLineStat('Edit', { old_string: 'a', new_string: 'b' }, undefined, false), { kind: 'skipped', reason: 'failed' });
     assert.deepEqual(toolLineStat('NotebookEdit', { notebook_path: '/n.ipynb' }, undefined, true), { kind: 'uncounted', reason: 'notebook_edit' });
     assert.equal(toolLineStat('Bash', { command: 'ls' }, undefined, true), undefined);
+  });
+});
+
+describe('Claude adapter — request-ledger block order', () => {
+  const at = '2026-12-16T00:00:00.000Z';
+  const user = (): HistoryMessage => ({
+    type: 'user',
+    uuid: 'u1',
+    parent_tool_use_id: null,
+    message: { role: 'user', content: 'go' },
+  });
+  const assistant = (uuid: string, content: unknown[]): HistoryMessage => ({
+    type: 'assistant',
+    uuid,
+    parent_tool_use_id: null,
+    message: { id: 'msg_1', content },
+  });
+  const ledger = (content: unknown[]) => ({ type: 'api-request-blob', message: { role: 'assistant', id: 'msg_1', content } });
+
+  it('resolves a message split across records from its request ledger', () => {
+    const messages = [
+      user(),
+      assistant('a1', [{ type: 'tool_use', id: 't1', name: 'Read', input: { file_path: '/x' } }]),
+      assistant('a2', [{ type: 'text', text: 'after' }]),
+    ];
+    const ledgers = blobLedgers([
+      ledger([
+        { type: 'text', text: 'after' },
+        { type: 'tool_use', id: 't1', name: 'Read', input: {} },
+      ]),
+    ]);
+    const { turns } = buildHistory(messages, at, ledgers);
+    const tool = turns[0]!.items.find((item) => item.id === 't1');
+    const textItem = turns[0]!.items.find((item) => item.type === 'message');
+    assert.ok(tool && textItem);
+    assert.equal(textItem.ext?.['afield/native_message_id'], 'msg_1');
+    assert.equal(textItem.ext?.['afield/content_block_index'], 0);
+    assert.equal(textItem.ext?.['afield/content_block_index_source'], 'message');
+    assert.equal(tool.ext?.['afield/native_message_id'], 'msg_1');
+    assert.equal(tool.ext?.['afield/content_block_index'], 1);
+    assert.equal(tool.ext?.['afield/content_block_index_source'], 'message');
+  });
+
+  it('resolves thinking blocks by text hash', () => {
+    const messages = [
+      user(),
+      assistant('a1', [{ type: 'thinking', thinking: 'plan it' }]),
+      assistant('a2', [{ type: 'tool_use', id: 't1', name: 'Read', input: {} }]),
+    ];
+    const ledgers = blobLedgers([
+      ledger([
+        { type: 'thinking', thinking: 'plan it', signature: 'sig-1' },
+        { type: 'tool_use', id: 't1', name: 'Read', input: {} },
+      ]),
+    ]);
+    const { turns } = buildHistory(messages, at, ledgers);
+    const thinking = turns[0]!.items.find((item) => item.type === 'thinking');
+    const tool = turns[0]!.items.find((item) => item.id === 't1');
+    assert.ok(thinking && tool);
+    assert.equal(thinking.ext?.['afield/content_block_index'], 0);
+    assert.equal(tool.ext?.['afield/content_block_index'], 1);
+  });
+
+  it('declares nothing when the ledger does not cover every block the message declares', () => {
+    const messages = [
+      user(),
+      assistant('a1', [{ type: 'text', text: 'after' }]),
+      assistant('a2', [{ type: 'tool_use', id: 't1', name: 'Read', input: {} }]),
+    ];
+    const ledgers = blobLedgers([ledger([{ type: 'tool_use', id: 't1', name: 'Read', input: {} }])]);
+    const { turns } = buildHistory(messages, at, ledgers);
+    for (const item of turns[0]!.items.filter((entry) => entry.type !== 'user')) {
+      assert.equal(item.ext?.['afield/native_message_id'], 'msg_1');
+      assert.equal(item.ext?.['afield/content_block_index'], undefined);
+      assert.equal(item.ext?.['afield/content_block_index_source'], undefined);
+    }
+  });
+
+  it('declares nothing when two ledgers disagree or a tool id is unanchored', () => {
+    const messages = [
+      user(),
+      assistant('a1', [{ type: 'tool_use', id: 't1', name: 'Read', input: {} }]),
+      assistant('a2', [{ type: 'text', text: 'after' }]),
+    ];
+    const conflicting = blobLedgers([
+      ledger([{ type: 'text', text: 'after' }, { type: 'tool_use', id: 't1', name: 'Read', input: {} }]),
+      ledger([{ type: 'tool_use', id: 't1', name: 'Read', input: {} }, { type: 'text', text: 'after' }]),
+    ]);
+    const first = buildHistory(messages, at, conflicting);
+    for (const item of first.turns[0]!.items.filter((entry) => entry.type !== 'user')) {
+      assert.equal(item.ext?.['afield/content_block_index'], undefined);
+    }
+    // A foreign tool id in the ledger means the caller's view is incomplete.
+    const unanchored = blobLedgers([
+      ledger([
+        { type: 'text', text: 'after' },
+        { type: 'tool_use', id: 't1', name: 'Read', input: {} },
+        { type: 'tool_use', id: 't-other', name: 'Read', input: {} },
+      ]),
+    ]);
+    const second = buildHistory(messages, at, unanchored);
+    for (const item of second.turns[0]!.items.filter((entry) => entry.type !== 'user')) {
+      assert.equal(item.ext?.['afield/content_block_index'], undefined);
+    }
+  });
+
+  it('never anchors a ledger on whitespace-only thinking', () => {
+    const messages = [
+      user(),
+      assistant('a1', [{ type: 'thinking', thinking: ' ' }]),
+      assistant('a2', [{ type: 'text', text: 'after' }]),
+    ];
+    const ledgers = blobLedgers([ledger([{ type: 'thinking', thinking: ' ' }])]);
+    const { turns } = buildHistory(messages, at, ledgers);
+    const textItem = turns[0]!.items.find((item) => item.type === 'message');
+    assert.ok(textItem);
+    assert.equal(textItem.ext?.['afield/content_block_index'], undefined);
+    assert.equal(textItem.ext?.['afield/content_block_index_source'], undefined);
   });
 });

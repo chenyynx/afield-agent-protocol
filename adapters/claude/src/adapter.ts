@@ -72,6 +72,7 @@ import type {
   SDKUserMessage,
 } from "@anthropic-ai/claude-agent-sdk";
 
+import { blobLedgers, type BlobLedger } from "./block-order.js";
 import {
   AGENT_TOOL_NAMES,
   CLAUDE_MODES,
@@ -1231,14 +1232,19 @@ export class ClaudeAgentAdapter implements AapHandler {
    * holds the whole history, and a compaction that started a new session file leaves the earlier part in the earlier
    * transcript.
    */
-  private async historyMessages(st: SessionState): Promise<HistoryMessage[]> {
+  private async historyMessages(st: SessionState): Promise<{ messages: HistoryMessage[]; ledgers: BlobLedger[] }> {
     const ids = st.chain.length > 0 ? st.chain : [st.nativeId ?? st.id];
     const out: HistoryMessage[] = [];
+    const ledgers: BlobLedger[] = [];
     const seen = new Set<string>();
     let storedContext: ContextUsage | undefined;
     for (const id of ids) {
       const records = await this.readTranscript(id);
       if (records === null) continue;
+      // The request-ledger lines (`api-request-blob`) live beside the message
+      // records; they prove a message's real block order when the transcript
+      // split it across several records.
+      for (const ledger of blobLedgers(records)) ledgers.push(ledger);
       for (const rec of transcriptMessages(records)) {
         if (rec.type === "system" && rec.subtype === "local_command") {
           const usage = storedContextUsageFromTranscript(rec.contextUsage, rec.timestamp);
@@ -1277,8 +1283,9 @@ export class ClaudeAgentAdapter implements AapHandler {
       }
     }
     st.storedContextUsage = storedContext;
-    if (out.length > 0) return out;
-    return (await this.sdk.getSessionMessages(st.nativeId ?? st.id, { dir: st.cwd })) as HistoryMessage[];
+    if (out.length > 0) return { messages: out, ledgers };
+    const fallback = (await this.sdk.getSessionMessages(st.nativeId ?? st.id, { dir: st.cwd })) as HistoryMessage[];
+    return { messages: fallback, ledgers: [] };
   }
 
   protected ensureHydrated(st: SessionState, options: { keepEpoch?: boolean } = {}): Promise<void> {
@@ -1299,9 +1306,9 @@ export class ClaudeAgentAdapter implements AapHandler {
   protected async hydrate(st: SessionState, options: { keepEpoch?: boolean } = {}): Promise<void> {
     if (!st.exists || st.live || st.turn) return;
     const session = this.engine.getSession(st.id);
-    const messages = await this.historyMessages(st);
+    const { messages, ledgers } = await this.historyMessages(st);
     if (st.live || st.turn) return;
-    const built = buildHistory(messages, session.updated_at);
+    const built = buildHistory(messages, session.updated_at, ledgers);
     this.estimateContext(st, messages);
     const newest = built.turns[built.turns.length - 1];
     const newestAt = newest?.ended_at || newest?.started_at || "";
